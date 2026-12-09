@@ -20,6 +20,7 @@ The files must be directly inside that directory, not inside a second nested dir
 ```text
 <koreader>/plugins/library-sync.koplugin/_meta.lua
 <koreader>/plugins/library-sync.koplugin/main.lua
+<koreader>/plugins/library-sync.koplugin/library_sync_metadata.lua
 <koreader>/plugins/library-sync.koplugin/providers/init.lua
 ```
 
@@ -73,7 +74,8 @@ Mirror requires a complete paginated OPDS response with a verifiable total. Unsu
 | Connection fails | Confirm the device can reach the server origin over the network. |
 | OPDS returns 401 | Use OPDS credentials, not normal server account credentials. |
 | Extra metadata is absent | Configure the optional normal server account credentials. |
-| Metadata refresh unexpectedly selects most books | Cancel it. Update Library Sync, verify API credentials, then retry; large queues require a second confirmation. |
+| Metadata refresh checks every matched book | This is expected with `Write server metadata to KOReader` enabled. Only changed fields are written. |
+| Metadata refresh unexpectedly proposes replacing most book files | Cancel the replacement, update Library Sync and verify API credentials before trying again. |
 | Extra metadata fails behind a proxy or tunnel | Use the public `https://` server URL. |
 | No books are downloaded | Confirm the selected sync source contains EPUB or CBZ files and the local path is writable. |
 | Author images fail | Enable Bookshelf integration and verify API credentials. |

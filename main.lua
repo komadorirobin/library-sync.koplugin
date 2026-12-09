@@ -9,6 +9,7 @@ local _ = require("gettext")
 local dump = require("dump")
 local Updater = require("grimmory_updater")
 local Providers = require("providers/init")
+local Metadata = require("library_sync_metadata")
 
 local GrimmorySync = WidgetContainer:new{
     name = "grimmorysync",
@@ -741,6 +742,8 @@ function GrimmorySync:loadSettings()
             selected_feed = "",
             selected_feed_label = "",
             mirror_selected_sync_source = false,
+            write_koreader_metadata = false,
+            write_koreader_keywords = false,
             auto_refresh_on_startup = false,
             auto_refresh_interval_hours = 0,
             auto_refresh_use_opds_updated = false,
@@ -816,6 +819,8 @@ function GrimmorySync:loadSettings()
         selected_feed = settings.selected_feed or "",
         selected_feed_label = settings.selected_feed_label or "",
         mirror_selected_sync_source = settingToBool(settings.mirror_selected_sync_source, false),
+        write_koreader_metadata = settingToBool(settings.write_koreader_metadata, false),
+        write_koreader_keywords = settingToBool(settings.write_koreader_keywords, false),
         auto_refresh_on_startup = settingToBool(settings.auto_refresh_on_startup, false),
         auto_refresh_interval_hours = normalizeAutoRefreshInterval(settings.auto_refresh_interval_hours),
         auto_refresh_use_opds_updated = settingToBool(settings.auto_refresh_use_opds_updated, false),
@@ -848,6 +853,8 @@ function GrimmorySync:saveSettings()
     file:write("selected_feed=" .. (self.selected_feed or "") .. "\n")
     file:write("selected_feed_label=" .. (self.selected_feed_label or "") .. "\n")
     file:write("mirror_selected_sync_source=" .. boolToSetting(self.mirror_selected_sync_source == true) .. "\n")
+    file:write("write_koreader_metadata=" .. boolToSetting(self.write_koreader_metadata == true) .. "\n")
+    file:write("write_koreader_keywords=" .. boolToSetting(self.write_koreader_keywords == true) .. "\n")
     file:write("auto_refresh_on_startup=" .. boolToSetting(self.auto_refresh_on_startup == true) .. "\n")
     file:write("auto_refresh_interval_hours=" .. tostring(self.auto_refresh_interval_hours or 0) .. "\n")
     file:write("auto_refresh_use_opds_updated=" .. boolToSetting(self.auto_refresh_use_opds_updated == true) .. "\n")
@@ -1124,6 +1131,8 @@ function GrimmorySync:init()
     self.selected_feed = settings.selected_feed or ""
     self.selected_feed_label = settings.selected_feed_label or ""
     self.mirror_selected_sync_source = settings.mirror_selected_sync_source == true
+    self.write_koreader_metadata = settings.write_koreader_metadata == true
+    self.write_koreader_keywords = settings.write_koreader_keywords == true
     self.auto_refresh_on_startup = settings.auto_refresh_on_startup == true
     self.auto_refresh_interval_hours = normalizeAutoRefreshInterval(settings.auto_refresh_interval_hours)
     self.auto_refresh_use_opds_updated = settings.auto_refresh_use_opds_updated == true
@@ -1297,6 +1306,10 @@ function GrimmorySync:addToMainMenu(menu_items)
                         self:startMetadataRefreshForOpenBook()
                     end)
                 end,
+            },
+            {
+                text = _("KOReader metadata"),
+                sub_item_table_func = function() return self:getKOReaderMetadataMenu() end,
             },
             {
                 text = _("Automatic metadata refresh"),
@@ -1546,6 +1559,35 @@ function GrimmorySync:runBookOrbitProtected(callback, cleanup)
     return false, err
 end
 
+function GrimmorySync:getKOReaderMetadataMenu()
+    return {
+        {
+            text = _("Write server metadata to KOReader"),
+            help_text = _("Sync updates the title, authors, series, series number and language for new and existing books. Metadata refresh updates KOReader only and skips file downloads. Manual edits are kept."),
+            checked_func = function() return self.write_koreader_metadata == true end,
+            keep_menu_open = true,
+            callback = function()
+                self.write_koreader_metadata = not self.write_koreader_metadata
+                self:saveSettings()
+            end,
+        },
+        {
+            text = _("Include categories as keywords"),
+            enabled_func = function() return self.write_koreader_metadata == true end,
+            checked_func = function() return self.write_koreader_keywords == true end,
+            keep_menu_open = true,
+            callback = function()
+                self.write_koreader_keywords = not self.write_koreader_keywords
+                self:saveSettings()
+            end,
+        },
+        {
+            text = _("Run Refresh existing metadata to apply these settings to your library. Turning them off leaves saved metadata in place."),
+            enabled = false,
+        },
+    }
+end
+
 function GrimmorySync:getAutomaticMetadataRefreshMenu()
     return {
         {
@@ -1569,6 +1611,7 @@ function GrimmorySync:getAutomaticMetadataRefreshMenu()
         },
         {
             text = _("Use OPDS updated timestamp as refresh trigger"),
+            enabled_func = function() return not self.write_koreader_metadata end,
             checked_func = function()
                 return self.auto_refresh_use_opds_updated == true
             end,
@@ -2542,8 +2585,20 @@ function GrimmorySync:getShelfSelectionMenu()
 end
 
 function GrimmorySync:seriesFromOpdsEntry(entry)
-    local series = xmlText(entry:match('<meta[^>]*property="belongs%-to%-collection"[^>]*id="series"[^>]*>([^<]+)</meta>'))
-    local series_index = xmlText(entry:match('<meta[^>]*property="group%-position"[^>]*refines="#series"[^>]*>([^<]+)</meta>'))
+    local series, series_index, series_id
+    local positions = {}
+    for attrs, value in entry:gmatch("<meta%s+([^>]+)>([^<]+)</meta>") do
+        local property = xmlAttr(attrs, "property")
+        if property == "belongs-to-collection" then
+            local id = xmlAttr(attrs, "id")
+            if not series or id == "series" then
+                series, series_id = xmlText(value), id
+            end
+        elseif property == "group-position" then
+            positions[xmlAttr(attrs, "refines") or ""] = xmlText(value)
+        end
+    end
+    if series then series_index = positions["#" .. (series_id or "series")] or positions[""] end
 
     if not series then
         series = xmlDecode(entry:match('<meta[^>]*name="calibre:series"[^>]*content="([^"]+)"'))
@@ -2567,6 +2622,23 @@ function GrimmorySync:seriesFromOpdsEntry(entry)
     end
 
     return series, series_index
+end
+
+-- Keep the first name for existing path rules, API matching and signatures.
+-- KOReader expects the complete author list in feed order.
+local function opdsAuthors(entry)
+    local names = {}
+    for block in entry:gmatch("<author%f[%s>][^>]*>(.-)</author>") do
+        local name = xmlText(block:match("<name[^>]*>(.-)</name>") or block)
+        if name then names[#names + 1] = name end
+    end
+    if #names == 0 then
+        for creator in entry:gmatch("<dc:creator[^>]*>(.-)</dc:creator>") do
+            local name = xmlText(creator)
+            if name then names[#names + 1] = name end
+        end
+    end
+    return names
 end
 
 function GrimmorySync:fetchBooklistFromServer()
@@ -2700,14 +2772,10 @@ function GrimmorySync:fetchBooklistFromServer()
         for entry in response:gmatch("<entry>(.-)</entry>") do
             entries_seen = entries_seen + 1
             local title = xmlText(entry:match("<title[^>]*>(.-)</title>"))
-            local author = xmlText(entry:match("<author>.-<name[^>]*>(.-)</name>.-</author>"))
-            -- Try alternative author formats if first pattern doesn't match
-            if not author then
-                author = xmlText(entry:match("<author[^>]*>(.-)</author>"))
-            end
-            if not author then
-                author = xmlText(entry:match('<dc:creator[^>]*>(.-)</dc:creator>'))
-            end
+            local authors = opdsAuthors(entry)
+            local author = authors[1]
+            local language = xmlText(entry:match("<dc:language[^>]*>(.-)</dc:language>")
+                or entry:match("<dcterms:language[^>]*>(.-)</dcterms:language>"))
 
             local description = xmlText(entry:match("<summary[^>]*>(.-)</summary>")
                 or entry:match("<content[^>]*>(.-)</content>"))
@@ -2742,6 +2810,12 @@ function GrimmorySync:fetchBooklistFromServer()
                 table.insert(genres, category)
             end
             
+            -- Decode keywords separately so file routing keeps its existing inputs.
+            local categories = {}
+            for attrs in entry:gmatch("<category%f[%s>][^>]*>") do
+                local term = xmlAttr(attrs, "term") or xmlAttr(attrs, "label")
+                if term then categories[#categories + 1] = term end
+            end
             local series, series_index = self:seriesFromOpdsEntry(entry)
             
             -- Extract updated/published timestamp. Grimmory metadata rewrites
@@ -2769,6 +2843,9 @@ function GrimmorySync:fetchBooklistFromServer()
                     book_file_id = book_file_id,
                     title = title,
                     author = author,
+                    authors = authors,
+                    language = language,
+                    metadata_categories = categories,
                     series = series,
                     series_index = series_index,
                     year = year,
@@ -4806,6 +4883,15 @@ function GrimmorySync:applyBookApiMetadata(remote_books, api_books)
             if series ~= "" then remote.series = series end
             if series_index ~= "" then remote.series_index = series_index end
             self:mergeBookCategories(remote, metadata)
+            if self.write_koreader_metadata and self.write_koreader_keywords then
+                local categories = remote.metadata_categories or {}
+                for _, key in ipairs({ "categories", "genres", "tags" }) do
+                    for _, value in ipairs(self:apiStringList(metadata[key])) do
+                        categories[#categories + 1] = value
+                    end
+                end
+                remote.metadata_categories = categories
+            end
             if primary_file then
                 remote.grimmory_file_name = self:metadataFieldValue(primary_file.fileName)
                 remote.grimmory_file_sub_path = self:metadataFieldValue(primary_file.fileSubPath)
@@ -4872,7 +4958,8 @@ function GrimmorySync:metadataRefreshApiGuard(enriched, enrich_result, remote_co
             return nil
         end
         return string.format(
-            _("Metadata refresh stopped before replacing local files because extra %s metadata could not be loaded: %s"),
+            self.write_koreader_metadata and _("Metadata refresh stopped because extra %s metadata could not be loaded: %s")
+                or _("Metadata refresh stopped before replacing local files because extra %s metadata could not be loaded: %s"),
             self:serverName(),
             tostring(enrich_result or _("unknown error"))
         )
@@ -4882,7 +4969,8 @@ function GrimmorySync:metadataRefreshApiGuard(enriched, enrich_result, remote_co
     local matched = tonumber(enrich_result) or 0
     if minimum_ratio and remote_count > 0 and (matched / remote_count) < minimum_ratio then
         return string.format(
-            _("Metadata refresh stopped before replacing local files because %s matched only %d of %d supported OPDS books to API metadata."),
+            self.write_koreader_metadata and _("Metadata refresh stopped because %s matched only %d of %d supported OPDS books to API metadata.")
+                or _("Metadata refresh stopped before replacing local files because %s matched only %d of %d supported OPDS books to API metadata."),
             self:serverName(),
             matched,
             remote_count
@@ -4893,6 +4981,8 @@ function GrimmorySync:metadataRefreshApiGuard(enriched, enrich_result, remote_co
 end
 
 function GrimmorySync:isLargeMetadataRefresh(queue, local_count)
+    -- This confirmation guards file replacement. A full sidecar pass is expected.
+    if queue and queue[1] and queue[1].reason == "sidecar" then return false end
     local count = #(queue or {})
     if count == 0 then return false end
     local_count = tonumber(local_count) or 0
@@ -6434,7 +6524,7 @@ end
 function GrimmorySync:buildMissingBookQueue(local_books, remote_books)
     local local_index = self:buildLocalBookIndex(local_books)
     local manifest = self:loadManifest()
-    local missing = {}
+    local missing, existing = {}, {}
     local manifest_changed = false
     local scope = self:currentSyncScope()
 
@@ -6456,6 +6546,9 @@ function GrimmorySync:buildMissingBookQueue(local_books, remote_books)
         end
 
         if matched_book then
+            if self.write_koreader_metadata and matched_book.path then
+                existing[#existing + 1] = { local_path = matched_book.path, remote = remote }
+            end
             if self.mirror_selected_sync_source == true
                 and self:trackManifestEntryScope(manifest, matched_book.path, remote) then
                 manifest_changed = true
@@ -6477,15 +6570,16 @@ function GrimmorySync:buildMissingBookQueue(local_books, remote_books)
         self:saveManifest(manifest)
     end
 
-    return missing, manifest
+    return missing, manifest, existing
 end
 
 function GrimmorySync:compareAndDownload(local_books, remote_books)
-    local missing, manifest = self:buildMissingBookQueue(local_books, remote_books)
+    local missing, manifest, existing = self:buildMissingBookQueue(local_books, remote_books)
+    local result = Metadata.runBlocking(self, existing)
     local manifest_changed = false
     
     if #missing == 0 then
-        return 0, nil
+        return 0, result.last_error
     end
     
     local count = 0
@@ -6502,7 +6596,7 @@ function GrimmorySync:compareAndDownload(local_books, remote_books)
             book.title
         ))
         
-        local downloaded, path = self:downloadBook(book)
+        local downloaded, path = self:downloadBook(book, nil, { metadata_result = result })
         if downloaded then
             count = count + 1
             if path then
@@ -6517,10 +6611,11 @@ function GrimmorySync:compareAndDownload(local_books, remote_books)
         self:saveManifest(manifest)
     end
     
-    return count, nil
+    if count > 0 then Metadata.notify(result) end
+    return count, result.last_error
 end
 
-function GrimmorySync:downloadMissingBooksAsync(missing, manifest, done_callback)
+function GrimmorySync:downloadMissingBooksAsync(missing, manifest, done_callback, metadata_result)
     local total = #missing
     local count = 0
     local failed = 0
@@ -6593,7 +6688,7 @@ function GrimmorySync:downloadMissingBooksAsync(missing, manifest, done_callback
                 return
             end
 
-            local downloaded, path, download_err = self:downloadBook(book)
+            local downloaded, path, download_err = self:downloadBook(book, nil, { metadata_result = metadata_result })
             if downloaded then
                 count = count + 1
                 if path then
@@ -6646,6 +6741,10 @@ function GrimmorySync:buildMetadataRefreshQueue(local_books, remote_books, optio
                 skipped = skipped + 1
                 queue_stats.skipped_open = queue_stats.skipped_open + 1
                 logger.info("[GrimmorySync] Skipping currently open book:", remote.title)
+            elseif self.write_koreader_metadata then
+                -- Recheck every match, including books downloaded before opt-in.
+                -- A sidecar update must never advance the file replacement signature.
+                matched[#matched + 1] = { remote = remote, local_path = matched_book.path, reason = "sidecar" }
             else
                 local manifest_entry = self:getManifestEntry(manifest, matched_book.path)
                 local signature_matches, should_migrate = self:metadataSignatureMatches(manifest_entry, remote)
@@ -6696,6 +6795,10 @@ end
 function GrimmorySync:refreshExistingMetadata(local_books, remote_books)
     local matched, skipped, manifest = self:buildMetadataRefreshQueue(local_books, remote_books)
 
+    if self.write_koreader_metadata then
+        local result = Metadata.runBlocking(self, matched, skipped)
+        return result.refreshed, result.last_error, result.skipped + result.skipped_open
+    end
     if #matched == 0 then
         return 0, nil, skipped
     end
@@ -6729,6 +6832,12 @@ end
 
 function GrimmorySync:refreshExistingMetadataAsync(matched, skipped, manifest, done_callback, options)
     options = options or {}
+    if self.write_koreader_metadata or (matched[1] and matched[1].reason == "sidecar") then
+        return Metadata.run(self, matched, skipped, function(ok, result)
+            if not ok then result.error = ABORTED end
+            done_callback(ok, result)
+        end, options.silent)
+    end
     local total = #matched
     local count = 0
     local failed = 0
@@ -7146,6 +7255,16 @@ function GrimmorySync:downloadBook(book, target_path, options)
         return false, nil, _("Downloaded file is empty or missing")
     end
 
+    -- Content-Disposition can identify an existing book that the feed alone
+    -- could not match. Apply the same metadata rules to either final path.
+    local function registerLocalBook(path)
+        self:queueBookOrbitRegistration(path, book)
+        if self.write_koreader_metadata then
+            local result = options.metadata_result or Metadata.newResult()
+            Metadata.apply(self, path, book, result)
+            if not options.metadata_result then Metadata.notify(result) end
+        end
+    end
     local adjusted_path = self:downloadPathFromResponse(
         book,
         target_path,
@@ -7160,7 +7279,7 @@ function GrimmorySync:downloadBook(book, target_path, options)
                 "[GrimmorySync] Server-named file already exists; keeping it unchanged:",
                 adjusted_path
             )
-            self:queueBookOrbitRegistration(adjusted_path, book)
+            registerLocalBook(adjusted_path)
             return true, adjusted_path
         end
         logger.info(
@@ -7207,7 +7326,7 @@ function GrimmorySync:downloadBook(book, target_path, options)
     -- The final path now contains the verified bytes. Hash it while the sync
     -- progress UI is already active, then batch the BookOrbit state write at
     -- the end of the operation instead of rewriting its state per book.
-    self:queueBookOrbitRegistration(full_path, book)
+    registerLocalBook(full_path)
 
     logger.info("[GrimmorySync] OK:", book.title, "(" .. attr.size .. " bytes)")
     if options.record_history ~= false then
@@ -7679,6 +7798,9 @@ function GrimmorySync:startSync()
     if self.mirror_selected_sync_source == true then
         confirm_text = _("Sync and mirror selected source?\n\nMissing books will be downloaded. Manifest-tracked local EPUB and CBZ files that are no longer in the selected sync source, plus older tracked duplicates of the same server book, will be moved to the local mirror trash. Other local files are left untouched. You can cancel at any time.")
     end
+    if self.write_koreader_metadata then
+        confirm_text = confirm_text .. _("\n\nKOReader metadata will also be updated for new and matched books. Manual edits are kept.")
+    end
     local confirm_dialog
     confirm_dialog = ConfirmBox:new{
         text = confirm_text,
@@ -7766,7 +7888,8 @@ function GrimmorySync:startMetadataRefreshForFile(file_path, options)
         local close_dialog
         close_dialog = ConfirmBox:new{
             text = string.format(
-                _("Refresh metadata for the open book?\n\n%s\n\nKOReader must close the book before Library Sync can replace the file safely."),
+                self.write_koreader_metadata and _("Refresh metadata for the open book?\n\n%s\n\nKOReader will close the book before updating its custom metadata. The book file stays unchanged.")
+                or _("Refresh metadata for the open book?\n\n%s\n\nKOReader must close the book before Library Sync can replace the file safely."),
                 self:displayNameForPath(file_path)
             ),
             ok_text = _("Close and refresh"),
@@ -7783,7 +7906,8 @@ function GrimmorySync:startMetadataRefreshForFile(file_path, options)
     local confirm_dialog
     confirm_dialog = ConfirmBox:new{
         text = string.format(
-            _("Refresh metadata for this book?\n\n%s\n\nOnly this local EPUB or CBZ file will be matched and replaced if server metadata has changed."),
+            self.write_koreader_metadata and _("Update KOReader metadata for this book?\n\n%s\n\nThe book file and manual edits will be preserved.")
+                or _("Refresh metadata for this book?\n\n%s\n\nOnly this local EPUB or CBZ file will be matched and replaced if server metadata has changed."),
             self:displayNameForPath(file_path)
         ),
         ok_text = _("Refresh"),
@@ -7809,7 +7933,8 @@ function GrimmorySync:startMetadataRefresh()
 
     local confirm_dialog
     confirm_dialog = ConfirmBox:new{
-        text = _("Refresh metadata in existing books?\n\nThe plugin will download matched EPUB and CBZ files again from the configured server and replace local files only after the download has been verified. Missing books are not downloaded here. The currently open book is skipped."),
+        text = self.write_koreader_metadata and _("Update KOReader metadata for all matched books?\n\nNo book files will be downloaded or replaced. Manual edits are preserved and the open book is skipped.")
+            or _("Refresh metadata in existing books?\n\nThe plugin will download matched EPUB and CBZ files again from the configured server and replace local files only after the download has been verified. Missing books are not downloaded here. The currently open book is skipped."),
         ok_text = _("Refresh"),
         cancel_text = _("Cancel"),
         ok_callback = function()
@@ -7860,6 +7985,13 @@ function GrimmorySync:syncCompleteMessage(stats, downloaded, cleanup_result)
         end
     end
 
+    if stats.metadata then
+        local result = stats.metadata
+        message = message .. string.format(
+            _("\nKOReader metadata updated: %d\nSkipped open: %d\nMetadata errors: %d"),
+            result.refreshed, result.skipped_open, result.failed)
+        if result.last_error then message = message .. "\n" .. result.last_error end
+    end
     return message .. self:apiMetadataWarning(stats.api_error)
 end
 
@@ -7947,7 +8079,7 @@ function GrimmorySync:performSync()
             #remote_books
         ))
         
-        local missing, manifest = self:buildMissingBookQueue(local_books, remote_books)
+        local missing, manifest, existing = self:buildMissingBookQueue(local_books, remote_books)
         local cleanup_queue, cleanup_stats = self:buildMirrorCleanupQueue(
             local_books,
             remote_books,
@@ -7956,6 +8088,7 @@ function GrimmorySync:performSync()
         )
         return true, {
             missing = missing,
+            existing = existing,
             manifest = manifest,
             cleanup_queue = cleanup_queue,
             cleanup_stats = cleanup_stats,
@@ -7995,7 +8128,7 @@ function GrimmorySync:performSync()
     local cleanup_queue = stats.cleanup_queue or {}
     local cleanup_stats = stats.cleanup_stats or {}
 
-    local function continueSync()
+    local function downloadAndCleanUp()
       local function finishWithMirrorCleanup(downloaded)
         local function showResult(cleanup_result)
             cleanup_result = cleanup_result or {}
@@ -8047,7 +8180,11 @@ function GrimmorySync:performSync()
           return
       end
 
+      local updated_before_download = stats.metadata and stats.metadata.refreshed or 0
       self:downloadMissingBooksAsync(missing, stats.manifest, function(done_ok, result)
+        if stats.metadata and stats.metadata.refreshed > updated_before_download then
+            Metadata.notify(stats.metadata)
+        end
         self:closeProgressDialog()
         result = result or {}
 
@@ -8094,7 +8231,24 @@ function GrimmorySync:performSync()
         end
 
           finishWithMirrorCleanup(result.downloaded or 0)
-      end)
+      end, stats.metadata)
+    end
+
+    local function continueSync()
+        if not self.write_koreader_metadata then return downloadAndCleanUp() end
+        Metadata.run(self, stats.existing, 0, function(ok, result)
+            self:closeProgressDialog()
+            stats.metadata = result
+            if not ok then
+                self.sync_running = false
+                UIManager:show(InfoMessage:new{
+                    text = string.format(_("Sync canceled. Updated KOReader metadata for %d books."), result.refreshed),
+                    timeout = 5,
+                })
+                return
+            end
+            downloadAndCleanUp()
+        end)
     end
 
     if self.mirror_selected_sync_source == true
@@ -8329,7 +8483,8 @@ function GrimmorySync:performMetadataRefreshForFile(file_path)
             })
         else
             local message = string.format(
-                _("No file was replaced.\n\n%s"),
+                self.write_koreader_metadata and _("No KOReader metadata needed updating.\n\n%s")
+                or _("No file was replaced.\n\n%s"),
                 stats.target_name or target_name
             ) .. self:apiMetadataWarning(stats.api_error)
             UIManager:show(InfoMessage:new{

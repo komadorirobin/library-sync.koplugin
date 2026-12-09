@@ -37,6 +37,7 @@ The plugin was previously distributed as `grimmory-sync.koplugin`. New installat
 - Downloads for books missing on the device.
 - Optional mirror mode for moving books removed from the selected sync source to local trash.
 - Safe, manifest-based metadata refresh for existing EPUB and CBZ files.
+- Optional KOReader metadata updates that keep book files and their hashes unchanged.
 - Optional automatic metadata refresh at startup or on an interval.
 - Configurable folder routing and file naming.
 - Bookshelf-compatible author image downloads and BookOrbit uploads.
@@ -247,7 +248,7 @@ Select `All books (default)` before a full-library refresh.
 
 It also moves older manifest-tracked duplicate files when multiple local paths point to the same stable server book ID. The current download-profile path is kept when available; otherwise the most recently tracked copy is kept. Other local files are left untouched, and the currently open book is skipped. The trash folder is ignored by future local scans.
 
-Library Sync matches manifest-tracked books by stable server ID before comparing filenames. Changing a BookOrbit title, subtitle, volume formatting, or source filename therefore does not make an existing tracked book appear missing. Metadata refresh replaces the existing local path and does not rename it automatically.
+Library Sync matches manifest-tracked books by stable server ID before comparing filenames. Changing a BookOrbit title, subtitle, volume formatting, or source filename therefore does not make an existing tracked book appear missing. Metadata refresh keeps the existing local path.
 
 Mirror cleanup only starts after every OPDS page has loaded successfully and the server's advertised catalogue total has been verified. Unsupported entries such as PDF books count as present on the server, so they protect matching tracked files from cleanup, but Library Sync does not download them. A failed, incomplete, or unverifiable catalogue aborts the sync before downloads or local moves. Large cleanup queues require a second confirmation showing the local count, received server count, and exact number of files to move.
 
@@ -267,19 +268,42 @@ To download missing books:
 Menu -> Magnifying glass -> Library Sync -> Sync missing books
 ```
 
-To replace matched local EPUB or CBZ files when metadata has changed:
+To refresh books you already have, run
 
 ```text
 Menu -> Magnifying glass -> Library Sync -> Refresh existing metadata
 ```
 
-The first metadata refresh records the current state in `library_sync_manifest.lua` and may refresh previously untracked books once. Later runs skip unchanged books. Replacements are downloaded to a temporary file, checked for non-zero size, and moved into place only after the existing file has been backed up. Existing `grimmory_sync_manifest.lua` files are read as migration fallbacks.
+The currently open book is skipped. To refresh one EPUB or CBZ file, long-press it in KOReader's file browser and choose `Refresh server metadata`. To refresh the open book, use `Refresh open book metadata`. Library Sync asks before closing it.
+
+### Update KOReader metadata without replacing book files
+
+Turn on **Library Sync → KOReader metadata → Write server metadata to KOReader**.
+This option is off by default. Run **Refresh existing metadata** once to apply
+it to books already on your device. Both manual and automatic refresh then
+update KOReader's `custom_metadata.lua` without downloading or replacing any
+book files. This preserves the file hashes used for progress sync.
+
+**Sync missing books** also checks every matched local book and applies the
+metadata after each successful download. Grimmory and BookOrbit supply the
+title, authors, series, series number and language when available. KOReader
+gets one author per line. File naming and matching still use the first author.
+Enable **Include categories as keywords** separately to import OPDS categories
+and API categories, genres and tags. Summaries are ignored so a shortened
+server description never replaces the full description.
+
+Library Sync remembers the values it wrote. A field you edit in KOReader
+takes precedence on later syncs. Missing server fields leave existing values
+alone. Turning either option off leaves previously saved values in place.
+Use **Book information → Edit** in KOReader to change or reset them.
+
+### Replace changed book files (default)
+
+With **Write server metadata to KOReader** off, the first metadata refresh records the current state in `library_sync_manifest.lua` and may refresh previously untracked books once. Later runs skip unchanged books. Replacements are downloaded to a temporary file, checked for non-zero size, and moved into place only after the existing file has been backed up. Existing `grimmory_sync_manifest.lua` files are read as migration fallbacks.
 
 When configured API metadata cannot be loaded completely, metadata refresh stops before replacing local files instead of comparing a degraded OPDS-only state with previously enriched signatures. An unusually large manual refresh queue requires a second confirmation with exact counts.
 
 Description comparisons use normalized text, so a server switching between equivalent HTML and plain-text descriptions does not replace otherwise unchanged book files. Actual description text changes are still detected.
-
-The currently open book is skipped. To refresh one EPUB or CBZ file, long-press it in KOReader's file browser and choose `Refresh server metadata`. To refresh the open book, use `Refresh open book metadata`; Library Sync will ask before closing it.
 
 ## SimpleUI Actions
 
@@ -299,7 +323,7 @@ Automatic refresh is off by default. Available options are:
 - `Check interval`
 - `Use OPDS updated timestamp as refresh trigger`
 
-Automatic refresh stops without replacing files when its queue is unusually large. Run a manual refresh to inspect and confirm that queue.
+The timestamp trigger and large-queue protection apply only to file replacement. Automatic refresh stops before an unusually large replacement. Run a manual refresh to inspect and confirm that queue.
 
 Automatic checks scan the local library and contact the server, so they consume more battery than manual-only use. Timers stop while KOReader is suspended and restart on resume.
 

@@ -373,6 +373,14 @@ local entry = [[
 local series, series_index = plugin:seriesFromOpdsEntry(entry)
 assert(series == "Apollo")
 assert(series_index == "2")
+do
+    local name, number = plugin:seriesFromOpdsEntry([[
+      <meta refines='#other' property='group-position'>9</meta>
+      <meta refines='#coll' property='group-position'>2.5</meta>
+      <meta id='coll' property='belongs-to-collection'>Earth &amp; Sky</meta>
+    ]])
+    assert(name == "Earth & Sky" and number == "2.5")
+end
 assert(plugin:bookIdFromOpds(entry, "/api/v1/opds/42/download?fileId=9") == "42")
 assert(plugin:bookFileIdFromOpds(entry, "/api/v1/opds/42/download?fileId=9") == "9")
 assert(plugin:isLikelyBookDownloadLink({
@@ -469,6 +477,30 @@ assert(parsed_books[1].book_file_id == "9")
 assert(parsed_books[1].series == "Apollo")
 assert(parsed_books[1].series_index == "2")
 assert(parsed_books[1].download_url == "/api/v1/opds/42/download?fileId=9")
+
+-- Exercise both provider paths without changing the primary author used for routing.
+do
+    local previous = plugin.server_type
+    local key = "/api/v1/opds/catalog?page=1&size=50"
+    for _, provider in ipairs({ "grimmory", "bookorbit" }) do
+        plugin.server_type = provider
+        responses[key] = catalog_feed:gsub("</author>", [=[</author>
+            <author role="author"><name>Second &amp; Third</name></author>
+            <dc:language>sv</dc:language><category term="A &amp; B"/>
+            <category term='Fantasy'/>]=])
+        local entry = assert(plugin:fetchBooklistFromServer())[1]
+        assert(entry.author == "Chris Hadfield" and #entry.authors == 2)
+        assert(entry.authors[2] == "Second & Third" and entry.language == "sv")
+        assert(entry.metadata_categories[1] == "A & B" and entry.metadata_categories[2] == "Fantasy")
+        assert(plugin:authorSortName(entry) == plugin:authorSortName(parsed_books[1]))
+        responses[key] = catalog_feed:gsub("<author>.-</author>",
+            "<dc:creator>One</dc:creator><dc:creator>Two</dc:creator>")
+        entry = assert(plugin:fetchBooklistFromServer())[1]
+        assert(entry.author == "One" and entry.authors[2] == "Two")
+    end
+    plugin.server_type = previous
+    responses[key] = catalog_feed
+end
 
 local linked_path = "/library/The Apollo Murders.epub"
 fake_files[linked_path] = true
@@ -1107,4 +1139,174 @@ plugin:migrateManifestSignature(migrated_description_entry, unchanged)
 assert(migrated_description_entry.signature == plugin:remoteMetadataSignature(unchanged))
 assert(not migrated_description_entry.signature:match("<p>"))
 
+local function testCustomMetadata()
+    local Metadata = require("library_sync_metadata")
+    local ui = require("ui/uimanager")
+    local files, writes, invalidated, notifications = {}, 0, {}, 0
+    local pending, message, fail_write
+    local function copy(t)
+        local out = {}
+        for k, v in pairs(t) do out[k] = type(v) == "table" and copy(v) or v end
+        return out
+    end
+    package.loaded["docsettings"] = {
+        findCustomMetadataFile = function(_, path) return files[path] and path end,
+        openSettingsFile = function(path)
+            local data = copy(files[path] or {})
+            return {
+                readSetting = function(_, k) return data[k] end,
+                saveSetting = function(_, k, v) data[k] = v end,
+                flushCustomMetadata = function(_, dest)
+                    if fail_write then return nil end
+                    files[dest], writes = data, writes + 1
+                    return true
+                end,
+            }
+        end,
+    }
+    package.loaded["ui/event"] = { new = function(_, name, path) return { name, path } end }
+    function ui:broadcastEvent(event)
+        if event[1] == "InvalidateMetadataCache" then invalidated[event[2]] = true end
+        if event[1] == "BookMetadataChanged" then notifications = notifications + 1 end
+    end
+    function ui:scheduleIn(_, callback) pending = callback end
+    function ui:show(dialog) message = dialog.text end
+    require("ui/widget/infomessage").new = function(_, dialog) return dialog end
+
+    for _, provider in ipairs({ "grimmory", "bookorbit" }) do
+        local p = dofile("main.lua")
+        local manifest = { books = {} }
+        local path = "/library/" .. provider .. ".epub"
+        local books = { { path = path, filename = provider .. ".epub" } }
+        fake_files[path] = true
+        local book = {
+            title = "Server title", author = "A", authors = { "A", "B" }, language = "sv",
+            book_id = "42", metadata_categories = { "OPDS", "Fantasy" }, genres = {},
+            description = "Truncated…", file_extension = "epub",
+        }
+        p.server_type, p.server_url, p.local_path = provider, "https://example.org", "/library"
+        p.ui = { bookinfo = { getDocProps = function()
+            return { title = "Original", description = "Full description", display_title = "Generated" }
+        end } }
+        p.loadManifest = function() return manifest end
+        p.saveManifest = function() error("Sidecar update changed replacement manifest") end
+        p.downloadBook = function() error("Unexpected download") end
+        p.showProgressDialog = function() end
+        p.closeProgressDialog = function() end
+        p.scanLocalBooks = function() return books end
+        p.fetchBooklistFromServer = function() return { book } end
+        p.enrichRemoteBooksWithBookApiMetadata = function() return true, 1 end
+        p:storeManifestEntry(manifest, path, book)
+        local signature = manifest.books[path].signature
+        p:performSync()
+        assert(not files[path] and message:find("Sync complete"), message)
+        local queue = p:buildMetadataRefreshQueue(books, { book })
+        assert(#queue == 0)
+
+        -- Even with no missing downloads and an unchanged manifest, opt-in backfills the book.
+        p.write_koreader_metadata = true
+        p:performSync()
+        assert(message:find("KOReader metadata updated: 1"), message)
+        local data = assert(files[path])
+        assert(data.custom_props.authors == "A\nB" and data.custom_props.language == "sv")
+        assert(not data.custom_props.keywords and not data.custom_props.description)
+        assert(data.doc_props.description == "Full description" and not data.doc_props.display_title)
+        assert(invalidated[path])
+        local before = writes
+        p:performSync()
+        assert(writes == before and not p.sync_running)
+        data.custom_props.title, data.custom_props.language = "Local title", nil
+        data.custom_props.description, data.extra = "Local description", true
+        book.title, book.authors[2], book.language = "New title", "C", "en"
+        p.write_koreader_keywords = true
+        assert(p:applyBookApiMetadata({ book }, { {
+            id = 42, title = book.title, seriesName = "Cycle", seriesIndex = 2.5,
+            categories = { { name = "Fantasy" }, "API" }, tags = { "Tag" },
+        } }) == 1)
+        local matched, skipped = p:buildMetadataRefreshQueue(books, { book })
+        assert(#matched == 1 and matched[1].reason == "sidecar")
+        local result
+        p:refreshExistingMetadataAsync(matched, skipped, manifest, function(ok, r)
+            assert(ok)
+            result = r
+        end)
+        assert(result.refreshed == 1 and files[path].extra)
+        local props = files[path].custom_props
+        assert(props.title == "Local title" and props.language == nil and props.authors == "A\nC")
+        assert(props.description == "Local description" and props.series == "Cycle" and props.series_index == "2.5")
+        assert(props.keywords == "OPDS\nFantasy\nAPI\nTag")
+        assert(manifest.books[path].signature == signature)
+        props.series, book.series_index = "My series", "4"
+        p.write_koreader_keywords, book.metadata_categories = false, { "Changed" }
+        assert(p:refreshExistingMetadata(books, { book }) == 0)
+        p.write_koreader_metadata = false
+        assert(p:buildMetadataRefreshQueue(books, { book })[1].reason ~= "sidecar")
+    end
+
+    -- Simulate only transport and filesystem operations. The real download
+    -- logic must commit the file before any KOReader overrides become visible.
+    do
+        local p = dofile("main.lua")
+        local path = "/library/new.epub"
+        local book = { title = "Delivered", file_extension = "epub", download_url = "/download" }
+        p.server_type, p.server_url, p.local_path = "grimmory", "https://example.org", "/library"
+        p.username, p.password, p.write_koreader_metadata = "", "", true
+        p.ui = { bookinfo = { getDocProps = function(_, file)
+            assert(fake_files[file])
+            return { title = "Original" }
+        end } }
+        local rename, remove = os.rename, os.remove
+        os.remove = function(file) fake_files[file] = nil end
+        os.rename = function(from, to)
+            assert(fake_files[from] and not files[to])
+            fake_files[to], fake_files[from] = true, nil
+            return true
+        end
+        local options = { record_history = false, metadata_result = Metadata.newResult() }
+        p.downloadToTemporaryFile = function() return false, "HTTP 503", 503 end
+        assert(not p:downloadBook(book, path, options))
+        assert(not files[path] and options.metadata_result.refreshed == 0)
+        p.downloadToTemporaryFile = function(_, url, headers, tmp)
+            fake_files[tmp] = true
+            return true, nil, 200, {}
+        end
+        assert(p:downloadBook(book, path, options))
+        os.rename, os.remove = rename, remove
+        assert(files[path].custom_props.title == "Delivered" and options.metadata_result.refreshed == 1)
+    end
+
+    local path = "/library/manual.epub"
+    local p = { write_koreader_metadata = true, isCurrentDocumentPath = function() return false end }
+    local book = { title = "Server", author = "Author" }
+    fake_files[path] = true
+    files[path] = { custom_props = { title = "Manual" }, doc_props = { title = "Original" } }
+    local result = Metadata.newResult()
+    fail_write = true
+    Metadata.apply(p, path, book, result)
+    assert(result.failed == 1 and not files[path].custom_props.authors)
+    fail_write = false
+    Metadata.apply(p, path, book, result)
+    assert(result.refreshed == 1 and files[path].custom_props.title == "Manual")
+    assert(files[path].custom_props.authors == "Author" and not files[path].library_sync_props.title)
+    files[path] = {}
+    Metadata.apply(p, path, book, result)
+    Metadata.apply(p, "/missing.epub", book, result)
+    assert(result.failed == 3 and not next(files[path]))
+    p.isCurrentDocumentPath = function() return true end
+    Metadata.apply(p, path, book, result)
+    assert(result.skipped_open == 1)
+
+    local queue, finished = {}, false
+    for i = 1, 10 do queue[i] = { local_path = path, remote = book } end
+    local before = notifications
+    Metadata.run(p, queue, 0, function(ok, r)
+        assert(not ok and r.skipped_open == 8 and r.remaining == 2)
+        finished = true
+    end, true)
+    assert(not finished and pending)
+    p.abort_sync = true
+    pending()
+    assert(finished and notifications == before)
+end
+testCustomMetadata()
 print("provider contract tests passed")
