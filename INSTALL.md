@@ -21,6 +21,7 @@ The files must be directly inside that directory, not inside a second nested dir
 <koreader>/plugins/library-sync.koplugin/_meta.lua
 <koreader>/plugins/library-sync.koplugin/main.lua
 <koreader>/plugins/library-sync.koplugin/library_sync_metadata.lua
+<koreader>/plugins/library-sync.koplugin/library_sync_covers.lua
 <koreader>/plugins/library-sync.koplugin/providers/init.lua
 ```
 
@@ -51,6 +52,8 @@ Choose Grimmory or BookOrbit, enter the server origin URL or full `/api/v1/opds`
 For Grimmory, use the KOReader Sync credentials for OPDS. The optional normal Grimmory account credentials enable extra series metadata, genres, tags, Hardcover identifiers, original filenames, and Bookshelf author images.
 
 For BookOrbit, create dedicated OPDS credentials under BookOrbit's OPDS settings. The optional normal BookOrbit account credentials enable extra genres, tags, Hardcover identifiers, and Bookshelf author images.
+
+To use the server's book covers, enable **Library Sync → KOReader metadata → Use server covers**. BookOrbit provides full-size covers over OPDS. For full-size Grimmory covers, enter your normal Grimmory account credentials as well. Run **Refresh existing metadata** to apply covers to your existing library.
 
 ## 4. Run the first sync
 

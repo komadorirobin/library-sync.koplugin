@@ -24,12 +24,7 @@ local function lines(values)
     if #result > 0 then return table.concat(result, "\n") end
 end
 
-local function write(plugin, path, book)
-    if not plugin.write_koreader_metadata then return "skipped" end
-    if plugin:isCurrentDocumentPath(path) then return "skipped_open" end
-    local attr = require("libs/libkoreader-lfs").attributes(path)
-    if not attr or attr.mode ~= "file" then return "failed", _("Book file is missing.") end
-
+local function writeProps(plugin, path, book)
     local DocSettings = require("docsettings")
     local existing = DocSettings:findCustomMetadataFile(path)
     local settings = DocSettings.openSettingsFile(existing)
@@ -94,18 +89,49 @@ local function broadcast(name, path)
 end
 
 function Metadata.newResult(skipped)
-    return { refreshed = 0, skipped = skipped or 0, skipped_open = 0, failed = 0, remaining = 0 }
+    return { refreshed = 0, covers_updated = 0, cover_checks = 0, skipped = skipped or 0, skipped_open = 0, failed = 0, remaining = 0 }
+end
+
+local function writeCover(plugin, path, book, result)
+    return require("library_sync_covers").apply(plugin, path, book, result)
+end
+
+local function apply(plugin, path, book, result)
+    if plugin:isCurrentDocumentPath(path) then return "skipped_open" end
+    local attr = require("libs/libkoreader-lfs").attributes(path)
+    if not attr or attr.mode ~= "file" then return "failed", _("Book file is missing.") end
+
+    local props, cover, err, cover_err
+    if plugin.write_koreader_metadata then
+        props, err = writeProps(plugin, path, book)
+    end
+    if plugin.use_server_covers and book.cover_url then
+        -- Keep a cover error independent of a successful text update. Network
+        -- exceptions may contain a private URL, so never log their raw contents.
+        local ok
+        ok, cover, cover_err = pcall(writeCover, plugin, path, book, result)
+        if not ok then cover, cover_err = "failed", _("Cannot update KOReader custom cover.") end
+        if cover == "refreshed" then result.covers_updated = result.covers_updated + 1 end
+    end
+    if props == "refreshed" or cover == "refreshed" then
+        broadcast("InvalidateMetadataCache", path)
+        return "refreshed", err or cover_err
+    end
+    if err or cover_err then return "failed", err or cover_err end
+    return "skipped"
 end
 
 function Metadata.apply(plugin, path, book, result)
-    local ok, status, err = pcall(write, plugin, path, book)
+    local ok, status, err = pcall(apply, plugin, path, book, result)
     if not ok then
         logger.warn("[LibrarySync] Custom metadata error:", path, status)
         status, err = "failed", _("Cannot update KOReader custom metadata.")
     end
     result[status] = result[status] + 1
-    if status == "refreshed" then broadcast("InvalidateMetadataCache", path) end
-    if err then result.last_error = err end
+    if err then
+        if status == "refreshed" then result.failed = result.failed + 1 end
+        result.last_error = err
+    end
 end
 
 function Metadata.notify(result)
@@ -129,17 +155,21 @@ end
 function Metadata.run(plugin, queue, skipped, done, silent)
     local result = Metadata.newResult(skipped)
     local i, total = 0, #queue
+    local next_progress, next_check = 0, 0
     local function step()
-        if not silent and not plugin.abort_sync and i < total and i % 40 == 0 then
+        if not silent and not plugin.abort_sync and i < total and (i >= next_progress or result.cover_checks >= next_check) then
+            next_progress, next_check = i + 40, result.cover_checks + 5
             plugin:showProgressDialog(string.format(
                 _("Updating KOReader metadata…\n\nChecked: %d of %d\nUpdated: %d\nFailed: %d"),
                 i, total, result.refreshed, result.failed))
         end
-        local limit = math.min(i + 8, total)
+        local checks, limit = result.cover_checks, math.min(i + 8, total)
         while i < limit and not plugin.abort_sync do
             i = i + 1
             local item = queue[i]
             Metadata.apply(plugin, item.local_path, item.remote, result)
+            -- Give the UI a chance to process Cancel between network requests.
+            if result.cover_checks > checks then break end
         end
         if i < total and not plugin.abort_sync then
             UIManager:scheduleIn(0.01, step)

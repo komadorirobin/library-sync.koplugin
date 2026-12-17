@@ -18,6 +18,12 @@ return {
         { endpoint = "/api/v1/opds/shelves", kind = "shelf" },
         { endpoint = "/api/v1/opds/magic-shelves", kind = "magic" },
     },
+    book_cover_path = function(book_id)
+        return "/api/v1/media/book/" .. tostring(book_id) .. "/cover"
+    end,
+    cover_timestamp = function(href)
+        return href:match("/cover%?(%d[^#]*)")
+    end,
     author_image_path = function(author_id)
         return "/api/v1/media/author/" .. tostring(author_id) .. "/photo"
     end,

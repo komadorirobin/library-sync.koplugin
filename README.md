@@ -37,7 +37,7 @@ The plugin was previously distributed as `grimmory-sync.koplugin`. New installat
 - Downloads for books missing on the device.
 - Optional mirror mode for moving books removed from the selected sync source to local trash.
 - Safe, manifest-based metadata refresh for existing EPUB and CBZ files.
-- Optional KOReader metadata updates that keep book files and their hashes unchanged.
+- Optional KOReader metadata and cover updates that keep book files and their hashes unchanged.
 - Optional automatic metadata refresh at startup or on an interval.
 - Configurable folder routing and file naming.
 - Bookshelf-compatible author image downloads and BookOrbit uploads.
@@ -52,6 +52,7 @@ The plugin was previously distributed as `grimmory-sync.koplugin`. New installat
 | All-books OPDS sync | Yes | Yes |
 | Restricted sync sources | Libraries, Shelves, and Magic Shelves | Libraries, Collections, and SmartScopes |
 | Extra genres, tags, and Hardcover IDs | Grimmory API | BookOrbit API |
+| Custom book covers | Full size with a server account, otherwise OPDS | Full size via OPDS |
 | Bookshelf author images | Yes | Yes |
 | Upload local Bookshelf author images | No | Yes |
 | Reading progress and highlight sync | Not handled | Use BookOrbit's official KOReader plugin |
@@ -297,9 +298,32 @@ takes precedence on later syncs. Missing server fields leave existing values
 alone. Turning either option off leaves previously saved values in place.
 Use **Book information → Edit** in KOReader to change or reset them.
 
+### Use server covers
+
+Turn on **Library Sync → KOReader metadata → Use server covers**, then run
+**Refresh existing metadata** to update books already on your device.
+**Sync missing books** also checks matched books and saves a cover after
+each successful download. The option is off by default and works independently
+of text metadata. With either option enabled, refresh leaves EPUB and CBZ
+files intact.
+
+- **Grimmory** uses the full-size image when you configure a Grimmory account.
+  OPDS alone supplies a thumbnail. Adding an account later upgrades the
+  thumbnail on the next refresh.
+- **BookOrbit** supplies full-size covers through OPDS. Library Sync checks
+  the cover version when available. Otherwise it asks the server whether the
+  image has changed using its ETag.
+
+Library Sync saves a KOReader custom cover and a small checksum record in
+the book's metadata folder. It leaves existing manual covers alone and stops
+updating an image if you replace it yourself. To resume syncing that book,
+reset its custom cover in KOReader and run a refresh. Turning cover sync
+off leaves saved covers in place. If the server has no cover or the image
+cannot be read, your existing cover stays in place.
+
 ### Replace changed book files (default)
 
-With **Write server metadata to KOReader** off, the first metadata refresh records the current state in `library_sync_manifest.lua` and may refresh previously untracked books once. Later runs skip unchanged books. Replacements are downloaded to a temporary file, checked for non-zero size, and moved into place only after the existing file has been backed up. Existing `grimmory_sync_manifest.lua` files are read as migration fallbacks.
+With both **Write server metadata to KOReader** and **Use server covers** off, the first metadata refresh records the current state in `library_sync_manifest.lua` and may refresh previously untracked books once. Later runs skip unchanged books. Replacements are downloaded to a temporary file, checked for non-zero size, and moved into place only after the existing file has been backed up. Existing `grimmory_sync_manifest.lua` files are read as migration fallbacks.
 
 When configured API metadata cannot be loaded completely, metadata refresh stops before replacing local files instead of comparing a degraded OPDS-only state with previously enriched signatures. An unusually large manual refresh queue requires a second confirmation with exact counts.
 

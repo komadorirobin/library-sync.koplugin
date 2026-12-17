@@ -450,6 +450,8 @@ local catalog_feed = [[
 <feed>
   <entry>
     <title>The Apollo Murders</title>
+    <link rel="http://opds-spec.org/image/thumbnail" href="/thumb"/>
+    <link rel="http://opds-spec.org/image" href="/api/v1/opds/42/cover?t=example&amp;v=1"/>
     <id>urn:bookorbit:book:42</id>
     <updated>2026-06-26T12:00:00.000Z</updated>
     <author><name>Chris Hadfield</name></author>
@@ -474,6 +476,7 @@ local parsed_books = assert(plugin:fetchBooklistFromServer())
 assert(#parsed_books == 1)
 assert(parsed_books[1].book_id == "42")
 assert(parsed_books[1].book_file_id == "9")
+assert(parsed_books[1].cover_url == "/api/v1/opds/42/cover?t=example&v=1")
 assert(parsed_books[1].series == "Apollo")
 assert(parsed_books[1].series_index == "2")
 assert(parsed_books[1].download_url == "/api/v1/opds/42/download?fileId=9")
@@ -1309,4 +1312,200 @@ local function testCustomMetadata()
     assert(finished and notifications == before)
 end
 testCustomMetadata()
+
+-- Real file I/O with KOReader, network and digest stand-ins. Exercise
+-- the plugin's refresh queue and normal download path, not just the writer.
+local function testServerCovers()
+    local Metadata = require("library_sync_metadata")
+    local ds = require("docsettings")
+    local ui = require("ui/uimanager")
+    local util = require("util")
+    local root = os.tmpname()
+    assert(os.remove(root))
+    local made = os.execute('mkdir "' .. root .. '"')
+    assert(made == true or made == 0)
+    local jpg, png = root .. "/cover.jpg", root .. "/cover.png"
+    local marker = root .. "/.library-sync-cover"
+    local function read(f)
+        local file = io.open(f, "rb")
+        if not file then return nil end
+        local bytes = file:read("*a")
+        file:close()
+        return bytes
+    end
+    local function write(f, bytes)
+        local file = assert(io.open(f, "wb"))
+        assert(file:write(bytes))
+        assert(file:close())
+    end
+    local function clear()
+        os.remove(jpg)
+        os.remove(png)
+        os.remove(marker)
+    end
+    local ids, n = {}, 0
+    package.loaded["ffi/sha2"] = { sha256 = function(s)
+        if not ids[s] then n = n + 1; ids[s] = tostring(n) end
+        return ids[s]
+    end }
+    package.loaded["ui/renderimage"] = { renderImageData = function(_, data)
+        if not data:find("bad") then return { free = function() end } end
+    end }
+    package.loaded.mime = { b64 = function() return "opds" end }
+    util.makePath = function(dir) return dir == root end
+    util.fileExists = function(file) return read(file) ~= nil end
+    ds.getCustomLocationCandidates = function() return {root} end
+    ds.findCustomCoverFile = function() return read(jpg) and jpg or read(png) and png end
+    local changes, invalidations = 0, 0
+    function ui:broadcastEvent(e)
+        if e[1] == "BookMetadataChanged" then changes = changes + 1 end
+        if e[1] == "InvalidateMetadataCache" then invalidations = invalidations + 1 end
+    end
+    local p = dofile("main.lua")
+    local path = root .. "/test.epub"
+    local books = { { path = path, filename = "test.epub" } }
+    local book = { book_id = "42", title = "test", file_extension = "epub", download_url = "/download" }
+    local manifest = {books = {}}
+    fake_files[path] = true
+    write(path, "original")
+    p.server_type, p.server_url, p.local_path = "grimmory", "https://example.org", root
+    p.username, p.password = "user", "pwd"
+    p:storeManifestEntry(manifest, path, book)
+    p.loadManifest = function() return manifest end
+    p.saveManifest = function() error("Unexpected manifest change") end
+    p.saveSettings = function() end
+    p.showProgressDialog = function() end
+    local download = p.downloadBook
+    p.downloadBook = function() error("Unexpected book replacement") end
+    local menu = p:getKOReaderMetadataMenu()
+    assert(menu[3].text == "Use server covers" and not menu[3].checked_func())
+    menu[3].callback()
+    assert(menu[3].checked_func() and not p.write_koreader_metadata)
+    assert(not p:metadataRefreshApiGuard(false, "HTTP 503", 1))
+    local requests, status, data, tag = {}, 200, "\255\216\255thumb", '"v1"'
+    local api_status = 200
+    function p:httpRequest(url, opts)
+        requests[#requests+1] = {url = url, headers = opts.headers, redirects = opts.follow_redirects}
+        local code = url:find("/media/") and api_status or status
+        if code ~= 200 then return true, "HTTP error", code end
+        assert(opts.sink(data))
+        return true, nil, code, {etag = tag}
+    end
+    local function refresh(updated, errors)
+        local matched, skipped = p:buildMetadataRefreshQueue(books, {book})
+        assert(#matched == 1 and matched[1].reason == "sidecar")
+        local result
+        p:refreshExistingMetadataAsync(matched, skipped, manifest, function(ok, r) assert(ok); result = r end)
+        assert(result and result.covers_updated == updated and result.failed == (errors or 0), result and result.last_error)
+        assert(read(path) == "original")
+        return result
+    end
+    refresh(0)
+    book.cover_url = "/api/v1/opds/42/cover?2026-01-01"
+    p.ui = { document = { file = path } }
+    assert(refresh(0).skipped_open == 1)
+    p.ui = nil
+    write(jpg, "manual")
+    refresh(0)
+    assert(#requests == 0 and read(jpg) == "manual")
+    clear()
+    refresh(1)
+    assert(changes == 1 and invalidations == 1 and read(jpg) == data)
+    assert(requests[1].headers.authorization == "Basic opds" and requests[1].redirects == false)
+    package.loaded.library_sync_covers = nil -- re-read on-disk ownership after restart
+    refresh(0)
+    assert(#requests == 1 and changes == 1 and invalidations == 1)
+    p.loginToServerApi = function() return "api-token" end
+    p.fetchBookMetadataFromServerApi = function() return {} end
+    assert(p:enrichRemoteBooksWithBookApiMetadata({book}))
+    data = "\137PNG\r\n\26\nfull"
+    refresh(1) -- upgrade an OPDS thumbnail even when its timestamp is unchanged
+    assert(requests[2].url == "https://example.org/api/v1/media/book/42/cover")
+    assert(requests[2].headers.authorization == "Bearer api-token" and read(png) == data and not read(jpg))
+    refresh(0)
+    assert(#requests == 2 and not read(marker):find("api%-token"))
+    local saved = data
+    book.cover_url, api_status = "/api/v1/opds/42/cover?2026-02-01", 503
+    refresh(0, 1)
+    assert(read(png) == saved)
+    clear()
+    data = "\255\216\255fallback"
+    refresh(1)
+    assert(read(jpg) == data and requests[#requests].headers.authorization == "Basic opds")
+    write(jpg, "manual replacement")
+    local before = #requests
+    book.cover_url = "/api/v1/opds/42/cover?2026-03-01"
+    refresh(0)
+    assert(#requests == before and read(jpg) == "manual replacement")
+    clear()
+
+    p.server_type = "bookorbit"
+    book.cover_url = "/api/v1/opds/42/cover?t=private"
+    refresh(1)
+    assert(not read(marker):find("private"))
+    status, book.cover_url = 304, "/api/v1/opds/42/cover?t=new"
+    refresh(0)
+    assert(requests[#requests].headers["if-none-match"] == tag)
+    status, tag, data = 200, '"v2"', "\255\216\255replacement"
+    refresh(1)
+    saved = data
+    assert(read(jpg) == saved)
+    for _, bad in ipairs({"<html>login</html>", "\255\216\255bad"}) do
+        data = bad
+        refresh(0, 1)
+        assert(read(jpg) == saved)
+    end
+    -- A reliable BookOrbit cover version avoids even the conditional GET.
+    -- The API book must match by ID, never by title similarity.
+    local function version(stamp)
+        assert(p:applyBookApiMetadata({book}, {{id = 42, title = "test", coverVersion = stamp}}) == 1)
+    end
+    version("legacy:2026-01-01")
+    assert(not book.cover_version)
+    version("ebook:2026-01-01T12:00:00Z:-")
+    data = saved
+    refresh(0)
+    before = #requests
+    refresh(0)
+    assert(#requests == before)
+    version("ebook:2026-02-01T12:00:00Z:-")
+    data = "\255\216\255next version"
+    local rename = os.rename
+    os.rename = function(src, dest)
+        if dest == jpg then return nil, "write failed" end
+        return rename(src, dest)
+    end
+    refresh(0, 1)
+    os.rename = rename
+    assert(read(jpg) == saved)
+    refresh(1)
+    assert(read(jpg) == data)
+    before = #requests
+    book.cover_url = "https://example.org.evil.test/cover"
+    refresh(0, 1)
+    assert(#requests == before)
+    clear()
+    os.remove(path)
+    fake_files[path] = nil
+    book.cover_url, data = "/api/v1/opds/42/cover", saved
+    p.downloadBook = download
+    p.downloadToTemporaryFile = function(_, url, headers, tmp)
+        write(tmp, "delivered")
+        fake_files[tmp] = true
+        return true, nil, 200, {}
+    end
+    os.rename = function(src, dest)
+        if dest == path then fake_files[dest], fake_files[src] = true, nil end
+        return rename(src, dest)
+    end
+    assert(p:downloadBook(book, path, {record_history = false}))
+    os.rename = rename
+    assert(read(jpg) == saved and read(path) == "delivered")
+    menu[3].callback()
+    assert(not p:usesKOReaderSidecars())
+    clear()
+    assert(os.remove(path))
+    assert(os.remove(root))
+end
+testServerCovers()
 print("provider contract tests passed")

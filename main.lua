@@ -744,6 +744,7 @@ function GrimmorySync:loadSettings()
             mirror_selected_sync_source = false,
             write_koreader_metadata = false,
             write_koreader_keywords = false,
+            use_server_covers = false,
             auto_refresh_on_startup = false,
             auto_refresh_interval_hours = 0,
             auto_refresh_use_opds_updated = false,
@@ -821,6 +822,7 @@ function GrimmorySync:loadSettings()
         mirror_selected_sync_source = settingToBool(settings.mirror_selected_sync_source, false),
         write_koreader_metadata = settingToBool(settings.write_koreader_metadata, false),
         write_koreader_keywords = settingToBool(settings.write_koreader_keywords, false),
+        use_server_covers = settingToBool(settings.use_server_covers, false),
         auto_refresh_on_startup = settingToBool(settings.auto_refresh_on_startup, false),
         auto_refresh_interval_hours = normalizeAutoRefreshInterval(settings.auto_refresh_interval_hours),
         auto_refresh_use_opds_updated = settingToBool(settings.auto_refresh_use_opds_updated, false),
@@ -855,6 +857,7 @@ function GrimmorySync:saveSettings()
     file:write("mirror_selected_sync_source=" .. boolToSetting(self.mirror_selected_sync_source == true) .. "\n")
     file:write("write_koreader_metadata=" .. boolToSetting(self.write_koreader_metadata == true) .. "\n")
     file:write("write_koreader_keywords=" .. boolToSetting(self.write_koreader_keywords == true) .. "\n")
+    file:write("use_server_covers=" .. boolToSetting(self.use_server_covers == true) .. "\n")
     file:write("auto_refresh_on_startup=" .. boolToSetting(self.auto_refresh_on_startup == true) .. "\n")
     file:write("auto_refresh_interval_hours=" .. tostring(self.auto_refresh_interval_hours or 0) .. "\n")
     file:write("auto_refresh_use_opds_updated=" .. boolToSetting(self.auto_refresh_use_opds_updated == true) .. "\n")
@@ -1133,6 +1136,7 @@ function GrimmorySync:init()
     self.mirror_selected_sync_source = settings.mirror_selected_sync_source == true
     self.write_koreader_metadata = settings.write_koreader_metadata == true
     self.write_koreader_keywords = settings.write_koreader_keywords == true
+    self.use_server_covers = settings.use_server_covers == true
     self.auto_refresh_on_startup = settings.auto_refresh_on_startup == true
     self.auto_refresh_interval_hours = normalizeAutoRefreshInterval(settings.auto_refresh_interval_hours)
     self.auto_refresh_use_opds_updated = settings.auto_refresh_use_opds_updated == true
@@ -1559,6 +1563,11 @@ function GrimmorySync:runBookOrbitProtected(callback, cleanup)
     return false, err
 end
 
+-- Either opt-in makes refresh a sidecar operation, including covers alone.
+function GrimmorySync:usesKOReaderSidecars()
+    return self.write_koreader_metadata or self.use_server_covers
+end
+
 function GrimmorySync:getKOReaderMetadataMenu()
     return {
         {
@@ -1578,6 +1587,16 @@ function GrimmorySync:getKOReaderMetadataMenu()
             keep_menu_open = true,
             callback = function()
                 self.write_koreader_keywords = not self.write_koreader_keywords
+                self:saveSettings()
+            end,
+        },
+        {
+            text = _("Use server covers"),
+            help_text = _("Save covers from Grimmory or BookOrbit as KOReader custom covers. Manual covers are kept. With this enabled, metadata refresh never replaces book files, even when text metadata is off."),
+            checked_func = function() return self.use_server_covers == true end,
+            keep_menu_open = true,
+            callback = function()
+                self.use_server_covers = not self.use_server_covers
                 self:saveSettings()
             end,
         },
@@ -1611,7 +1630,7 @@ function GrimmorySync:getAutomaticMetadataRefreshMenu()
         },
         {
             text = _("Use OPDS updated timestamp as refresh trigger"),
-            enabled_func = function() return not self.write_koreader_metadata end,
+            enabled_func = function() return not self:usesKOReaderSidecars() end,
             checked_func = function()
                 return self.auto_refresh_use_opds_updated == true
             end,
@@ -2172,6 +2191,8 @@ function GrimmorySync:httpRequest(url, options)
             sink = sink,
         }
 
+        if options.follow_redirects == false then request.redirect = false end
+
         if body_text then
             headers["content-length"] = tostring(#body_text)
             request.source = ltn12.source.string(body_text)
@@ -2237,15 +2258,19 @@ function GrimmorySync:httpRequest(url, options)
     end
 end
 
-function GrimmorySync:makeRequest(endpoint)
+function GrimmorySync:opdsHeaders()
     local headers = {}
-    if self.username ~= "" and self.password ~= "" then
+    if (self.username or "") ~= "" and (self.password or "") ~= "" then
         local mime = require("mime")
         headers["authorization"] = "Basic " .. mime.b64(self.username .. ":" .. self.password)
     end
 
+    return headers
+end
+
+function GrimmorySync:makeRequest(endpoint)
     local body, err = self:httpRequest(self:buildServerUrl(endpoint), {
-        headers = headers,
+        headers = self:opdsHeaders(),
     })
     if err then
         return nil, err
@@ -2336,12 +2361,12 @@ function GrimmorySync:isLikelyBookDownloadLink(link)
     return false, type_lower
 end
 
-function GrimmorySync:opdsAcquisitionLink(entry, title)
+function GrimmorySync:opdsAcquisitionLink(entry, title, links)
     local cbz
     local fallback
     local fallback_reason
 
-    for _, link in ipairs(self:opdsLinks(entry)) do
+    for _, link in ipairs(links or self:opdsLinks(entry)) do
         local ok_link, reason = self:isLikelyBookDownloadLink(link)
         if ok_link then
             if reason == "epub" then
@@ -2781,12 +2806,17 @@ function GrimmorySync:fetchBooklistFromServer()
                 or entry:match("<content[^>]*>(.-)</content>"))
 
             local acquisition_links = {}
+            local cover_url, thumbnail_url
             for _, link in ipairs(self:opdsLinks(entry)) do
                 if self:isOpdsAcquisitionLink(link) then
                     acquisition_links[#acquisition_links + 1] = link
+                elseif link.rel == "http://opds-spec.org/image" then
+                    cover_url = cover_url or link.href
+                elseif link.rel == "http://opds-spec.org/image/thumbnail" then
+                    thumbnail_url = thumbnail_url or link.href
                 end
             end
-            local acquisition_link = self:opdsAcquisitionLink(entry, title)
+            local acquisition_link = self:opdsAcquisitionLink(entry, title, acquisition_links)
             local download_link = acquisition_link and acquisition_link.href or nil
             local identity_link = download_link
                 or (acquisition_links[1] and acquisition_links[1].href)
@@ -2856,6 +2886,7 @@ function GrimmorySync:fetchBooklistFromServer()
                     opds_file_name = opds_file_name,
                     file_extension = file_extension,
                     download_url = download_link,
+                    cover_url = cover_url or thumbnail_url,
                 })
             elseif title then
                 unsupported_entries = unsupported_entries + 1
@@ -4871,6 +4902,14 @@ function GrimmorySync:applyBookApiMetadata(remote_books, api_books)
         end
         if api_book then
             local metadata = self:bookApiMetadata(api_book)
+            if self.use_server_covers and self.server_type == SERVER_BOOKORBIT and match_source == "id" then
+                -- Only slot versions track cover changes. Legacy versions follow
+                -- the book timestamp, so leave those to OPDS revalidation.
+                local version = api_book.coverVersion
+                if type(version) == "string" and (version:match("^ebook:%d") or version:match("^audio:%d")) then
+                    remote.cover_version = version
+                end
+            end
             local primary_file = type(api_book.primaryFile) == "table" and api_book.primaryFile or nil
             local hardcover_id = self:metadataFieldValue(metadata.hardcoverId)
             local hardcover_book_id = self:metadataFieldValue(metadata.hardcoverBookId)
@@ -4933,6 +4972,14 @@ function GrimmorySync:enrichRemoteBooksWithBookApiMetadata(remote_books)
         return false, login_err
     end
 
+    -- Share the existing login only for the lifetime of this catalog.
+    -- Neither cover URLs nor access tokens are part of the manifest.
+    if self.use_server_covers and self:provider().book_cover_path then
+        local session = { token = token, base = self:serverBaseUrl() }
+        for _, remote in ipairs(remote_books) do
+            if remote.cover_url then remote.cover_session = session end
+        end
+    end
     local api_books, err = self:fetchBookMetadataFromServerApi(token)
     if not api_books then
         logger.warn("[GrimmorySync] Book metadata API enrichment failed:", err)
@@ -4944,6 +4991,8 @@ function GrimmorySync:enrichRemoteBooksWithBookApiMetadata(remote_books)
 end
 
 function GrimmorySync:metadataRefreshApiGuard(enriched, enrich_result, remote_count)
+    -- OPDS alone can supply covers. Preserve the existing guards for text and file refresh.
+    if self.use_server_covers and not self.write_koreader_metadata then return nil end
     remote_count = tonumber(remote_count) or 0
     local provider = self:provider()
     local api = provider.book_api or {}
@@ -5791,6 +5840,9 @@ function GrimmorySync:metadataRefreshMessage(stats, result, image_ok, image_resu
         result.failed or 0
     )
 
+    if self.use_server_covers then
+        message = message .. string.format(_("\nCovers updated: %d"), result.covers_updated or 0)
+    end
     if (result.failed or 0) > 0 and result.last_error then
         message = message .. "\n" .. string.format(_("Latest error: %s"), tostring(result.last_error))
     end
@@ -6546,7 +6598,7 @@ function GrimmorySync:buildMissingBookQueue(local_books, remote_books)
         end
 
         if matched_book then
-            if self.write_koreader_metadata and matched_book.path then
+            if self:usesKOReaderSidecars() and matched_book.path then
                 existing[#existing + 1] = { local_path = matched_book.path, remote = remote }
             end
             if self.mirror_selected_sync_source == true
@@ -6741,7 +6793,7 @@ function GrimmorySync:buildMetadataRefreshQueue(local_books, remote_books, optio
                 skipped = skipped + 1
                 queue_stats.skipped_open = queue_stats.skipped_open + 1
                 logger.info("[GrimmorySync] Skipping currently open book:", remote.title)
-            elseif self.write_koreader_metadata then
+            elseif self:usesKOReaderSidecars() then
                 -- Recheck every match, including books downloaded before opt-in.
                 -- A sidecar update must never advance the file replacement signature.
                 matched[#matched + 1] = { remote = remote, local_path = matched_book.path, reason = "sidecar" }
@@ -6795,7 +6847,7 @@ end
 function GrimmorySync:refreshExistingMetadata(local_books, remote_books)
     local matched, skipped, manifest = self:buildMetadataRefreshQueue(local_books, remote_books)
 
-    if self.write_koreader_metadata then
+    if self:usesKOReaderSidecars() then
         local result = Metadata.runBlocking(self, matched, skipped)
         return result.refreshed, result.last_error, result.skipped + result.skipped_open
     end
@@ -6832,7 +6884,7 @@ end
 
 function GrimmorySync:refreshExistingMetadataAsync(matched, skipped, manifest, done_callback, options)
     options = options or {}
-    if self.write_koreader_metadata or (matched[1] and matched[1].reason == "sidecar") then
+    if self:usesKOReaderSidecars() or (matched[1] and matched[1].reason == "sidecar") then
         return Metadata.run(self, matched, skipped, function(ok, result)
             if not ok then result.error = ABORTED end
             done_callback(ok, result)
@@ -7259,7 +7311,7 @@ function GrimmorySync:downloadBook(book, target_path, options)
     -- could not match. Apply the same metadata rules to either final path.
     local function registerLocalBook(path)
         self:queueBookOrbitRegistration(path, book)
-        if self.write_koreader_metadata then
+        if self:usesKOReaderSidecars() then
             local result = options.metadata_result or Metadata.newResult()
             Metadata.apply(self, path, book, result)
             if not options.metadata_result then Metadata.notify(result) end
@@ -7801,6 +7853,9 @@ function GrimmorySync:startSync()
     if self.write_koreader_metadata then
         confirm_text = confirm_text .. _("\n\nKOReader metadata will also be updated for new and matched books. Manual edits are kept.")
     end
+    if self.use_server_covers then
+        confirm_text = confirm_text .. _("\n\nServer covers will be checked for new and matched books. Manual covers are kept.")
+    end
     local confirm_dialog
     confirm_dialog = ConfirmBox:new{
         text = confirm_text,
@@ -7888,7 +7943,7 @@ function GrimmorySync:startMetadataRefreshForFile(file_path, options)
         local close_dialog
         close_dialog = ConfirmBox:new{
             text = string.format(
-                self.write_koreader_metadata and _("Refresh metadata for the open book?\n\n%s\n\nKOReader will close the book before updating its custom metadata. The book file stays unchanged.")
+                self:usesKOReaderSidecars() and _("Refresh metadata for the open book?\n\n%s\n\nKOReader will close the book before updating its custom metadata. The book file stays unchanged.")
                 or _("Refresh metadata for the open book?\n\n%s\n\nKOReader must close the book before Library Sync can replace the file safely."),
                 self:displayNameForPath(file_path)
             ),
@@ -7906,7 +7961,7 @@ function GrimmorySync:startMetadataRefreshForFile(file_path, options)
     local confirm_dialog
     confirm_dialog = ConfirmBox:new{
         text = string.format(
-            self.write_koreader_metadata and _("Update KOReader metadata for this book?\n\n%s\n\nThe book file and manual edits will be preserved.")
+            self:usesKOReaderSidecars() and _("Update KOReader metadata for this book?\n\n%s\n\nThe book file and manual edits will be preserved.")
                 or _("Refresh metadata for this book?\n\n%s\n\nOnly this local EPUB or CBZ file will be matched and replaced if server metadata has changed."),
             self:displayNameForPath(file_path)
         ),
@@ -7933,7 +7988,7 @@ function GrimmorySync:startMetadataRefresh()
 
     local confirm_dialog
     confirm_dialog = ConfirmBox:new{
-        text = self.write_koreader_metadata and _("Update KOReader metadata for all matched books?\n\nNo book files will be downloaded or replaced. Manual edits are preserved and the open book is skipped.")
+        text = self:usesKOReaderSidecars() and _("Update KOReader metadata for all matched books?\n\nNo book files will be downloaded or replaced. Manual edits are preserved and the open book is skipped.")
             or _("Refresh metadata in existing books?\n\nThe plugin will download matched EPUB and CBZ files again from the configured server and replace local files only after the download has been verified. Missing books are not downloaded here. The currently open book is skipped."),
         ok_text = _("Refresh"),
         cancel_text = _("Cancel"),
@@ -7990,6 +8045,9 @@ function GrimmorySync:syncCompleteMessage(stats, downloaded, cleanup_result)
         message = message .. string.format(
             _("\nKOReader metadata updated: %d\nSkipped open: %d\nMetadata errors: %d"),
             result.refreshed, result.skipped_open, result.failed)
+        if self.use_server_covers then
+            message = message .. string.format(_("\nCovers updated: %d"), result.covers_updated or 0)
+        end
         if result.last_error then message = message .. "\n" .. result.last_error end
     end
     return message .. self:apiMetadataWarning(stats.api_error)
@@ -8235,7 +8293,7 @@ function GrimmorySync:performSync()
     end
 
     local function continueSync()
-        if not self.write_koreader_metadata then return downloadAndCleanUp() end
+        if not self:usesKOReaderSidecars() then return downloadAndCleanUp() end
         Metadata.run(self, stats.existing, 0, function(ok, result)
             self:closeProgressDialog()
             stats.metadata = result
@@ -8483,7 +8541,7 @@ function GrimmorySync:performMetadataRefreshForFile(file_path)
             })
         else
             local message = string.format(
-                self.write_koreader_metadata and _("No KOReader metadata needed updating.\n\n%s")
+                self:usesKOReaderSidecars() and _("No KOReader metadata needed updating.\n\n%s")
                 or _("No file was replaced.\n\n%s"),
                 stats.target_name or target_name
             ) .. self:apiMetadataWarning(stats.api_error)
