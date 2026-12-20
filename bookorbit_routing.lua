@@ -149,9 +149,13 @@ local function policy()
         server_type = owner.server_type, filename_profile = owner.filename_profile,
         routing_profile = owner.routing_profile, path_rules_file = owner.path_rules_file,
     }, { __index = owner })
-    if owner.routing_profile == "custom" then
+    local rules_file_used = owner.routing_profile == "custom" or owner.filename_profile == "custom_rules"
+    p.rules_file_used = rules_file_used
+    local rules
+    if rules_file_used then
         p.rules_stamp = stamp(owner.path_rules_file)
-        local ok, rules = pcall(dofile, owner.path_rules_file or "")
+        local ok
+        ok, rules = pcall(dofile, owner.path_rules_file or "")
         if not ok or (type(rules) ~= "table" and type(rules) ~= "function") then
             fail(M.text("Could not load the custom Library Sync rules. No fallback folder was used.",
                 "Kunde inte läsa Library Syncs egna regler. Ingen reservmapp användes."))
@@ -173,6 +177,8 @@ local function policy()
             if not valid then fail(M.text("The custom Library Sync rules have an invalid structure. No fallback folder was used.",
                 "Library Syncs egna regler har ogiltig struktur. Ingen reservmapp användes.")) end
         end
+    end
+    if owner.routing_profile == "custom" then
         worker.customTargetPath = function(self, book)
             local helpers = self:pathRuleHelpers()
             local value
@@ -186,13 +192,13 @@ local function policy()
         return owner.normalizeTargetSubdir(self, safeSubdir(value))
     end
     p.worker = worker
-    p.needs_categories = owner:routingProfileRequiresGenres() or owner.routing_profile == "custom"
+    p.needs_categories = owner:routingProfileRequiresGenres() or rules_file_used
     return p
 end
 
 local function unchanged(p)
     if p.owner ~= M.owner or fingerprint(M.owner) ~= p.fingerprint
-        or (p.worker.routing_profile == "custom" and stamp(M.owner.path_rules_file) ~= p.rules_stamp) then
+        or (p.rules_file_used and stamp(M.owner.path_rules_file) ~= p.rules_stamp) then
         fail(M.text("Library Sync settings or rules changed. Close and reopen the download dialog/run.",
             "Library Syncs inställningar eller regler har ändrats. Stäng och öppna nedladdningen igen."))
     end

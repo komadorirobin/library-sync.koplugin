@@ -513,6 +513,28 @@ test("custom rules share the engine, are read before the sheet, and fail closed"
     owner.routing_profile, owner.path_rules_file = "swedish_genre_example", nil
     dofile = native_dofile
 end)
+test("custom filename rules apply to BookOrbit downloads and fail closed", function()
+    local native_dofile = dofile
+    local mode = "valid"
+    dofile = function(path)
+        if path ~= "/names.lua" then return native_dofile(path) end
+        if mode == "missing" then return { rules = {} } end
+        return { filename = function(b, h) return h.pad(b.series_index, 2) .. " - " .. b.title end }
+    end
+    files["/names.lua"] = { mode = "file", size = 1, modification = 1 }
+    local saved_profile, saved_file = owner.filename_profile, owner.path_rules_file
+    owner.filename_profile, owner.path_rules_file = "custom_rules", "/names.lua"
+    local b = book(); b.seriesIndex = "3"
+    local before = #transfers
+    catalog:downloadDefaultFile(b, b.files[1]); flush()
+    assert(#transfers == before + 1 and transfers[#transfers].path:match("/03 %- Hirayasumi%.epub$"), tostring(transfers[#transfers].path))
+    mode = "missing"
+    before = #transfers
+    catalog:downloadDefaultFile(b, b.files[1]); flush()
+    assert(#transfers == before, "missing filename rule must not download")
+    owner.filename_profile, owner.path_rules_file = saved_profile, saved_file
+    dofile = native_dofile
+end)
 test("replaced hooks are detected without removing another plugin's hook", function()
     local ours = Catalog.getLocalDownloadPath
     local foreign = function() return "/elsewhere" end

@@ -214,8 +214,29 @@ Custom rules may match `genre`/`genres`, `tag`/`tags`, `author`/`authors`, or us
 - `Server file name`: use Grimmory's original filename when available. For BookOrbit, Library Sync also reads the filename returned with the download; it falls back to `Title - Author.<ext>` only when no server filename is available.
 - `Library Sync default`: use `Author, Firstname - Title.<ext>`.
 - `Calibre title-authors`: use `Title - Authors.<ext>`.
+- `Custom rules file`: build the name from the same Lua rules file as the folder rules (see below). Works with any folder profile and needs only OPDS metadata, so it is usable without account API credentials (for example behind OIDC).
 
 New installations default to `Server file name`. Existing installations without a saved filename profile retain the former default naming behavior.
+
+### Custom file names
+
+The rules file may define `filename` as a template string, a function, or per rule (a matching rule's `filename` is used before the top-level one; the first matching rule that defines `filename` wins):
+
+```lua
+return {
+    -- Template: placeholders are author, author_sort, title, series, series_index.
+    filename = "{series_index} - {title} - {author}",
+
+    -- Or full control; helpers: pad, join_nonempty, filename_part, series, author_sort, has_genre...
+    -- filename = function(book, h)
+    --     return h.join_nonempty(" - ", h.pad(book.series_index, 2), book.title, book.author)
+    -- end,
+}
+```
+
+Template placeholders are raw values (`{series_index}` is not padded) and empty ones become empty text; use a function with `h.pad(value, width)` (`2` becomes `02`, `2.5` becomes `02.5`) and `h.join_nonempty(separator, ...)` for sortable names and optional parts. Unlike `{author}` in folder templates, `{author}` here is the author name as listed in the feed; `{author_sort}` is `Last, First`. Available `book` fields from OPDS: `title`, `author`, `authors`, `series`, `series_index`. The extension is added automatically, and unsafe characters and `/` are removed.
+
+If the rules file is missing or invalid, defines no `filename`, or produces an empty name, the sync stops with an explanation before downloading; there is no fallback name. Existing files are not renamed.
 
 The server's `.epub` or `.cbz` extension is preserved by every naming profile. Duplicate detection is broader than the selected profile: it checks server names, Library Sync names, Calibre names, article-sorted names, underscore variants, and title-only fallbacks.
 

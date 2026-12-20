@@ -150,6 +150,7 @@ local LEGACY_ROUTING_PROFILE_SWEDISH_EXAMPLE = "robin_legacy"
 local FILENAME_PROFILE_GRIMMORY = "grimmory_file"
 local FILENAME_PROFILE_SYNC_DEFAULT = "sync_default"
 local FILENAME_PROFILE_CALIBRE_TITLE_AUTHORS = "calibre_title_authors"
+local FILENAME_PROFILE_CUSTOM = "custom_rules"
 local ROUTING_PROFILE_LIST = {
     { id = ROUTING_PROFILE_FLAT, label = _("Library root") },
     { id = ROUTING_PROFILE_AUTHOR, label = _("Author folders") },
@@ -161,6 +162,7 @@ local FILENAME_PROFILE_LIST = {
     { id = FILENAME_PROFILE_GRIMMORY, label = _("Server file name") },
     { id = FILENAME_PROFILE_SYNC_DEFAULT, label = _("Library Sync default") },
     { id = FILENAME_PROFILE_CALIBRE_TITLE_AUTHORS, label = _("Calibre title-authors") },
+    { id = FILENAME_PROFILE_CUSTOM, label = _("Custom rules file") },
 }
 local AUTO_REFRESH_INTERVAL_LIST = {
     { hours = 0, label = _("Off") },
@@ -3182,7 +3184,34 @@ function GrimmorySync:pathRuleHelpers()
         sanitize = function(value)
             return self:sanitizePathComponent(value)
         end,
+        -- Filename helpers (custom filename rules).
+        pad = function(value, width)
+            return self:padSeriesIndex(value, width)
+        end,
+        filename_part = function(value)
+            return self:sanitizeFilenamePart(value) or ""
+        end,
+        join_nonempty = function(separator, ...)
+            local parts = {}
+            for index = 1, select("#", ...) do
+                local part = select(index, ...)
+                part = trim(tostring(part == nil and "" or part))
+                if part ~= "" then parts[#parts + 1] = part end
+            end
+            return table.concat(parts, separator or " - ")
+        end,
     }
+end
+
+-- Zero-pad the integer part of a series index: "2" -> "02", "2.5" -> "02.5".
+-- Values that are not plain numbers are returned unchanged.
+function GrimmorySync:padSeriesIndex(value, width)
+    value = trim(tostring(value == nil and "" or value))
+    width = tonumber(width) or 2
+    local integer, fraction = value:match("^(%d+)(%.?%d*)$")
+    if not integer then return value end
+    if #integer < width then integer = string.rep("0", width - #integer) .. integer end
+    return integer .. fraction
 end
 
 function GrimmorySync:formatPathTemplate(template, book, helpers)
@@ -3197,6 +3226,20 @@ function GrimmorySync:formatPathTemplate(template, book, helpers)
     return template:gsub("{([%w_]+)}", function(key)
         return values[key] or ""
     end)
+end
+
+function GrimmorySync:formatFilenameTemplate(template, book, helpers)
+    local values = {
+        author = self:sanitizeFilenamePart(book.author) or "",
+        author_sort = self:sanitizeFilenamePart(helpers.author_sort(book)) or "",
+        title = self:sanitizeFilenamePart(book.title) or "",
+        series = self:sanitizeFilenamePart(book.series) or "",
+        series_index = self:sanitizeFilenamePart(book.series_index) or "",
+    }
+    local result = template:gsub("{([%w_]+)}", function(key)
+        return values[key] or ""
+    end)
+    return result
 end
 
 function GrimmorySync:ruleValues(value)
@@ -3302,6 +3345,64 @@ function GrimmorySync:customTargetPath(book)
     return result or ""
 end
 
+-- Resolve the file name (without extension handling) from the custom rules
+-- file. Returns the name, or nil plus an explanation. Never falls back.
+function GrimmorySync:customFilename(book)
+    book = book or {}
+    local rules_path = self.path_rules_file or DEFAULT_PATH_RULES_FILE
+    local ok, rules = pcall(dofile, rules_path)
+    if not ok then
+        return nil, string.format(_("Could not load the custom rules file %s: %s"), tostring(rules_path), tostring(rules))
+    end
+    if type(rules) ~= "table" then
+        return nil, string.format(_("The custom rules file %s must return a table to use custom file names."), tostring(rules_path))
+    end
+
+    local helpers = self:pathRuleHelpers()
+    local source
+    local list = rules.rules or rules
+    if type(list) == "table" then
+        for _index, rule in ipairs(list) do
+            if type(rule) == "table" and rule.filename ~= nil then
+                local ok_match, matched = pcall(self.customRuleMatches, self, rule, book, helpers, true)
+                if not ok_match then
+                    return nil, string.format(_("Custom file name rule failed: %s"), tostring(matched))
+                end
+                if matched then
+                    source = rule.filename
+                    break
+                end
+            end
+        end
+    end
+    if source == nil then source = rules.filename end
+    if source == nil then
+        return nil, string.format(_("The custom rules file %s defines no 'filename' for this book."), tostring(rules_path))
+    end
+
+    local value
+    if type(source) == "string" then
+        value = self:formatFilenameTemplate(source, book, helpers)
+    elseif type(source) == "function" then
+        local ok_call, result = pcall(source, book, helpers)
+        if not ok_call then
+            return nil, string.format(_("Custom file name rule failed: %s"), tostring(result))
+        end
+        value = result
+    else
+        return nil, _("The custom 'filename' rule must be a template string or a function.")
+    end
+
+    if type(value) ~= "string" then
+        return nil, _("The custom file name rule did not return text.")
+    end
+    value = self:sanitizeFilenamePart(value)
+    if not value or value == "." or value == ".." then
+        return nil, _("The custom file name rule returned an empty file name.")
+    end
+    return value
+end
+
 function GrimmorySync:generateTargetPath(book)
     book = book or {}
     local profile = self.routing_profile or ROUTING_PROFILE_FLAT
@@ -3337,7 +3438,23 @@ function GrimmorySync:remoteBooksHaveGenres(remote_books)
     return false
 end
 
+function GrimmorySync:validateCustomFilenames(remote_books)
+    if self.filename_profile ~= FILENAME_PROFILE_CUSTOM then return true, nil end
+    for _index, book in ipairs(remote_books or {}) do
+        local filename, err = self:customFilename(book)
+        if not filename then
+            return false, string.format(
+                _("Custom file name rules could not name \"%s\":\n\n%s\n\nNo books were downloaded."),
+                tostring(book.title or "?"), tostring(err))
+        end
+    end
+    return true, nil
+end
+
 function GrimmorySync:validateDownloadRoutingMetadata(remote_books, api_error)
+    local names_ok, names_err = self:validateCustomFilenames(remote_books)
+    if not names_ok then return false, names_err end
+
     if not self:routingProfileRequiresGenres() or #(remote_books or {}) == 0 then
         return true, nil
     end
@@ -3504,6 +3621,10 @@ function GrimmorySync:preferredDownloadFilename(book)
         end
     elseif profile == FILENAME_PROFILE_CALIBRE_TITLE_AUTHORS then
         filename = self:calibreTitleAuthorsFilename(book)
+    elseif profile == FILENAME_PROFILE_CUSTOM then
+        local custom, err = self:customFilename(book)
+        if not custom then error(err, 0) end
+        filename = custom
     end
 
     filename = filename or self:syncDefaultFilename(book) or self:calibreTitleAuthorsFilename(book)
@@ -3530,6 +3651,9 @@ function GrimmorySync:generatePossibleFilenames(book)
     add(self:syncDefaultFilename(book), false)
     add(self:calibreTitleAuthorsFilename(book), false)
     add(self:calibreArticleSortedTitleAuthorsFilename(book), false)
+    if (self.filename_profile or FILENAME_PROFILE_SYNC_DEFAULT) == FILENAME_PROFILE_CUSTOM then
+        add(self:customFilename(book), false)
+    end
 
     local safe_title = self:sanitizeFilenamePart(book and book.title)
     add(safe_title, false)
@@ -5954,7 +6078,8 @@ function GrimmorySync:selectCanonicalManifestCandidate(remote, candidates)
     if #(candidates or {}) == 0 then return nil end
     if #candidates == 1 then return candidates[1] end
 
-    local preferred = self:normalizeForComparison(self:preferredDownloadRelativePath(remote))
+    local preferred_ok, preferred_path = pcall(self.preferredDownloadRelativePath, self, remote)
+    local preferred = preferred_ok and self:normalizeForComparison(preferred_path) or ""
     for _, candidate in ipairs(candidates) do
         local relative = self:normalizeForComparison(self:relativeBookPath(candidate.path))
         if preferred ~= "" and relative == preferred then
@@ -7217,7 +7342,11 @@ function GrimmorySync:downloadBook(book, target_path, options)
         dir_path = full_path:match("(.+)/[^/]+$") or self.local_path
         display_path = full_path
     else
-        display_path = self:preferredDownloadRelativePath(book)
+        local path_ok, relative_path = pcall(self.preferredDownloadRelativePath, self, book)
+        if not path_ok then
+            return false, nil, tostring(relative_path)
+        end
+        display_path = relative_path
 
         if display_path:match("/") then
             full_path = self.local_path .. "/" .. display_path

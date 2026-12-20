@@ -31,6 +31,12 @@ return {
         },
     },
 
+    -- Optional: file names (select "Custom rules file" under Download file naming).
+    -- Use a string template or a function; the extension is added automatically.
+    filename = function(book, h)
+        return h.join_nonempty(" - ", h.pad(book.series_index, 2), book.title, book.author)
+    end,
+
     -- Empty fallback means books that match no rule go into the library root.
     fallback = "",
 }
