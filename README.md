@@ -234,7 +234,7 @@ return {
 }
 ```
 
-Template placeholders are raw values (`{series_index}` is not padded) and empty ones become empty text; use a function with `h.pad(value, width)` (`2` becomes `02`, `2.5` becomes `02.5`) and `h.join_nonempty(separator, ...)` for sortable names and optional parts. Unlike `{author}` in folder templates, `{author}` here is the author name as listed in the feed; `{author_sort}` is `Last, First`. Available `book` fields from OPDS: `title`, `author`, `authors`, `series`, `series_index`. The extension is added automatically, and unsafe characters and `/` are removed.
+Template placeholders are raw values (`{series_index}` is not padded) and empty ones become empty text; use a function with `h.pad(value, width)` (`2` becomes `02`, `2.5` becomes `02.5`, and a trailing `.0` is dropped: `1.0` becomes `01`) and `h.join_nonempty(separator, ...)` for sortable names and optional parts. Unlike `{author}` in folder templates, `{author}` here is the author name as listed in the feed; `{author_sort}` is `Last, First`. Available `book` fields from OPDS: `title`, `author`, `authors`, `series`, `series_index`. The extension is added automatically, and unsafe characters and `/` are removed.
 
 If the rules file is missing or invalid, defines no `filename`, or produces an empty name, the sync stops with an explanation before downloading; there is no fallback name. Existing files are not renamed.
 

@@ -3204,6 +3204,8 @@ function GrimmorySync:pathRuleHelpers()
 end
 
 -- Zero-pad the integer part of a series index: "2" -> "02", "2.5" -> "02.5".
+-- Trailing zeros in the fraction are dropped ("1.0" -> "01", "2.50" -> "02.5"),
+-- because Calibre-style feeds send whole numbers as "1.0".
 -- Values that are not plain numbers are returned unchanged.
 function GrimmorySync:padSeriesIndex(value, width)
     value = trim(tostring(value == nil and "" or value))
@@ -3211,6 +3213,7 @@ function GrimmorySync:padSeriesIndex(value, width)
     local integer, fraction = value:match("^(%d+)(%.?%d*)$")
     if not integer then return value end
     if #integer < width then integer = string.rep("0", width - #integer) .. integer end
+    fraction = fraction:gsub("0+$", ""):gsub("^%.$", "")
     return integer .. fraction
 end
 

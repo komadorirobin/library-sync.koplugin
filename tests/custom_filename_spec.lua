@@ -61,6 +61,24 @@ assert(plugin:padSeriesIndex("", 2) == "")
 assert(plugin:padSeriesIndex(nil, 2) == "")
 assert(plugin:padSeriesIndex("1a", 2) == "1a")
 assert(plugin:padSeriesIndex("7", 3) == "007")
+assert(plugin:padSeriesIndex("1.0", 2) == "01")
+assert(plugin:padSeriesIndex("2.50", 2) == "02.5")
+assert(plugin:padSeriesIndex("10.0", 2) == "10")
+assert(plugin:padSeriesIndex("2.", 2) == "02")
+assert(plugin:padSeriesIndex("0.5", 2) == "00.5")
+assert(plugin:padSeriesIndex("0", 2) == "00")
+
+-- "NN. Title - Author" with a Calibre-style whole-number index "1.0".
+writeRules([[
+return {
+    filename = function(book, h)
+        local idx  = h.pad(book.series_index, 2)
+        local rest = h.join_nonempty(" - ", book.title, book.author)
+        return idx ~= "" and (idx .. ". " .. rest) or rest
+    end,
+}]])
+assert(plugin:preferredDownloadFilename({ title = "His Majesty's Dragon", author = "Naomi Novik",
+    series_index = "1.0", file_extension = "epub" }) == "01. His Majesty's Dragon - Naomi Novik.epub")
 
 -- Template string.
 writeRules('return { filename = "{series_index} - {title} - {author}" }')
