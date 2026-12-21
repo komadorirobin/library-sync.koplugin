@@ -93,8 +93,10 @@ Run offline fixture contracts with Lua 5.1/LuaJIT:
 
 ```sh
 lua5.1 tests/provider_contract_spec.lua
+lua5.1 tests/custom_filename_spec.lua
 lua5.1 tests/bookorbit_routing_spec.lua
 luajit tests/provider_contract_spec.lua
+luajit tests/custom_filename_spec.lua
 luajit tests/bookorbit_routing_spec.lua
 lua5.1 tests/updater_release_spec.lua
 luajit tests/updater_release_spec.lua

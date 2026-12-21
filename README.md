@@ -84,14 +84,14 @@ Library Sync, not the folder/name controls in BookOrbit's download sheet.
   modification to BookOrbit's installed files. Unknown plugin versions or
   detected hook conflicts block managed downloads rather than silently bypassing
   the rules. This is not a promise of compatibility with every future release.
-- BookOrbit still owns transfer verification, its existing replace/skip/collision
-  handling, local linking and progress sync. No server patch, additional web
+- BookOrbit manages transfer verification, local linking and progress sync.
+  Generated names have an extra check to prevent replacing an existing file. No server patch, additional web
   login, global KOReader download-folder change or new sync writer is introduced.
 - Folder rules using genres/tags need those fields. Missing fields or invalid
   custom rules stop the managed download with an explanation; an empty genre/tag
   list supplied by the server is valid. Bulk manifests omit these fields, so
   category-dependent profiles fetch the current book's details, one book at a
-  time inside the native bulk flow. Flat/author profiles do not add these calls.
+  time inside the native bulk flow. Flat/author profiles with simple filenames need no extra calls.
 - Server-file-name mode uses the selected file's advertised name/device-path
   basename. If none is available it asks you to choose another naming profile;
   it does not guess a path. Custom rules use the same helpers/category merging
@@ -209,36 +209,49 @@ Custom rules may match `genre`/`genres`, `tag`/`tags`, `author`/`authors`, or us
 
 ## Download File Naming
 
-`Download file naming` controls names for newly downloaded files:
+Open **Library Sync → Download file naming**. The selected profile applies to new downloads. Existing files keep their names and folders. New installations start with **Server file name**. Older installations without a saved profile keep the original Library Sync default.
 
-- `Server file name`: use Grimmory's original filename when available. For BookOrbit, Library Sync also reads the filename returned with the download; it falls back to `Title - Author.<ext>` only when no server filename is available.
-- `Library Sync default`: use `Author, Firstname - Title.<ext>`.
-- `Calibre title-authors`: use `Title - Authors.<ext>`.
-- `Custom rules file`: build the name from the same Lua rules file as the folder rules (see below). Works with any folder profile and needs only OPDS metadata, so it is usable without account API credentials (for example behind OIDC).
+| Profile | Example or behavior |
+| --- | --- |
+| Server file name | Uses the original filename when available. BookOrbit can supply it in the download response. The fallback is the title and author. |
+| Library Sync default | `West, Ada - Dawn.cbz` |
+| Calibre title-authors | `Dawn - Ada West.cbz` |
+| Manga | `Atlas - 02 - Dawn.cbz` |
+| Book series | `Atlas - 02 - Dawn - Ada West.epub` |
+| Standalone books | `Dawn - West, Ada.epub` |
+| Edit filename template… | Build your own pattern with the on-screen buttons or keyboard. |
+| Custom rules file | Use the same Lua file as the folder rules, with any folder profile. |
 
-New installations default to `Server file name`. Existing installations without a saved filename profile retain the former default naming behavior.
+### Build a template in KOReader
 
-### Custom file names
+1. Choose **Edit filename template…** and insert fields wherever you want them. The available fields are `{title}`, `{author}`, `{author_sort}`, `{series}` and `{series_index}`.
+2. Check the live preview. Tap it to switch between a numbered comic and a standalone book. Both examples use sample data.
+3. Tap **Series number** to cycle through `1`, `01`, `001` and `0001`. The same setting is available in the naming menu. This sets the minimum width of the whole number. At the default width of two, `1.0` becomes `01`, `2.50` becomes `02.5` and `120` stays `120`.
+4. Choose **Save and use** to activate your template. **Cancel** discards your edits.
 
-The rules file may define `filename` as a template string, a function, or per rule (a matching rule's `filename` is used before the top-level one; the first matching rule that defines `filename` wins):
+Separate optional parts with ` - ` (a hyphen with a space on each side). For example, `{series_index} - {title} - {author}` produces `02 - Dawn - Ada West.cbz` or `Spring - Sam Wood.epub` when the book has no series number. The series and number must be present in the metadata. Library Sync adds the selected file's extension and replaces path separators in names with hyphens.
+
+### Use a Lua rules file
+
+Select **Custom rules file path** to locate a trusted Lua file. Library Sync reads the rules once per sync. A matching entry in `rules` with a `filename` takes priority over the top-level `filename`. Folder and filename rules are evaluated independently. See [the full example](examples/path_rules.lua).
 
 ```lua
 return {
-    -- Template: placeholders are author, author_sort, title, series, series_index.
-    filename = "{series_index} - {title} - {author}",
-
-    -- Or full control; helpers: pad, join_nonempty, filename_part, series, author_sort, has_genre...
-    -- filename = function(book, h)
-    --     return h.join_nonempty(" - ", h.pad(book.series_index, 2), book.title, book.author)
-    -- end,
+    filename = function(book, h)
+        return h.join_nonempty(" - ", h.pad(book.series_index), book.title, book.author)
+    end,
 }
 ```
 
-Template placeholders are raw values (`{series_index}` is not padded) and empty ones become empty text; use a function with `h.pad(value, width)` (`2` becomes `02`, `2.5` becomes `02.5`, and a trailing `.0` is dropped: `1.0` becomes `01`) and `h.join_nonempty(separator, ...)` for sortable names and optional parts. Unlike `{author}` in folder templates, `{author}` here is the author name as listed in the feed; `{author_sort}` is `Last, First`. Available `book` fields from OPDS: `title`, `author`, `authors`, `series`, `series_index`. The extension is added automatically, and unsafe characters and `/` are removed.
+The helper `h.pad(value)` uses the menu setting. Pass an explicit width such as `h.pad(value, 3)` to override it. Lua string templates such as `filename = "{title} - {author}"` use the raw series number and replace missing fields with empty text. In a filename, `{author}` follows the feed and `{author_sort}` puts the surname first. Rules can use OPDS fields without account API credentials. BookOrbit bulk downloads fetch missing categories for genre/tag filters. Set `needs_categories = true` on the returned table if a filename callback needs genres or tags.
 
-If the rules file is missing or invalid, defines no `filename`, or produces an empty name, the sync stops with an explanation before downloading; there is no fallback name. Existing files are not renamed.
+### Collisions and existing files
 
-The server's `.epub` or `.cbz` extension is preserved by every naming profile. Duplicate detection is broader than the selected profile: it checks server names, Library Sync names, Calibre names, article-sorted names, underscore variants, and title-only fallbacks.
+For the new profiles, Library Sync checks the complete destination, including folders and extension, before downloading. `A/01.cbz` and `B/01.cbz` can coexist. If two different books would use the same path, the sync stops and lists the conflicting books. Add a series or title field, or choose separate folders. A missing or invalid rule or an empty name also stops the sync.
+
+Library Sync recognizes tracked books by their server, sync source, book identity and format, even after a profile change. It leaves an occupied destination with a different or unknown identity untouched. The three original naming profiles retain their broader filename matching. BookOrbit's own bulk downloader can assign a unique name when two books in one batch would collide.
+
+Thanks to [Martin Ried](https://github.com/MartinRied/library-sync.koplugin) for the Lua filename rules and series-number formatting.
 
 ## Sync Sources
 

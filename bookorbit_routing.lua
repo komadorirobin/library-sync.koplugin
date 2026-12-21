@@ -1,5 +1,6 @@
 -- Optional, fail-closed adapter for BookOrbit's native catalog downloads.
 -- No BookOrbit files, global download_dir, file links or reading data are changed.
+local Naming = require("library_sync_naming")
 local M = {}
 local unpack = unpack or table.unpack
 local frames = setmetatable({}, { __mode = "k" })
@@ -119,7 +120,7 @@ end
 local function fingerprint(owner)
     return table.concat({ tostring(owner.server_type), tostring(owner.server_url), tostring(owner.local_path),
         tostring(owner.routing_profile), tostring(owner.path_rules_file), tostring(owner.filename_profile),
-        tostring(owner.bookorbit_download_rules) }, "\0")
+        tostring(owner.filename_template), tostring(owner.filename_digits), tostring(owner.bookorbit_download_rules) }, "\0")
 end
 
 local function stamp(path)
@@ -160,24 +161,12 @@ local function policy()
             fail(M.text("Could not load the custom Library Sync rules. No fallback folder was used.",
                 "Kunde inte läsa Library Syncs egna regler. Ingen reservmapp användes."))
         end
-        if type(rules) == "table" then
-            local valid = rules.resolve == nil or type(rules.resolve) == "function"
-            if not rules.resolve then
-                local list = rules.rules or rules
-                valid = valid and type(list) == "table" and (rules.fallback == nil or type(rules.fallback) == "string")
-                if valid then
-                    for _, rule in ipairs(list) do
-                        if type(rule) ~= "table" or (rule.when ~= nil and type(rule.when) ~= "function")
-                            or (rule.path ~= nil and type(rule.path) ~= "string")
-                            or (rule.folder ~= nil and type(rule.folder) ~= "string")
-                            or (rule.fallback ~= nil and type(rule.fallback) ~= "string") then valid = false; break end
-                    end
-                end
-            end
-            if not valid then fail(M.text("The custom Library Sync rules have an invalid structure. No fallback folder was used.",
-                "Library Syncs egna regler har ogiltig struktur. Ingen reservmapp användes.")) end
+        if not Naming.validRules(rules) then
+            fail(M.text("The custom Library Sync rules have an invalid structure. No fallback folder was used.",
+                "Library Syncs egna regler har ogiltig struktur. Ingen reservmapp användes."))
         end
     end
+    worker._path_rules = rules
     if owner.routing_profile == "custom" then
         worker.customTargetPath = function(self, book)
             local helpers = self:pathRuleHelpers()
@@ -192,7 +181,7 @@ local function policy()
         return owner.normalizeTargetSubdir(self, safeSubdir(value))
     end
     p.worker = worker
-    p.needs_categories = owner:routingProfileRequiresGenres() or rules_file_used
+    p.needs_categories = owner:routingProfileRequiresGenres() or owner.routing_profile == "custom" or Naming.needsCategories(rules)
     return p
 end
 
@@ -222,8 +211,8 @@ end
 
 local function route(p, detail, file)
     if p.needs_categories and (type(detail.genres) ~= "table" or type(detail.tags) ~= "table") then
-        fail(M.text("The folder rules need genres/tags, but BookOrbit did not supply them. No fallback folder was used.",
-            "Mappreglerna behöver genrer/taggar, men BookOrbit skickade inte dessa. Ingen reservmapp användes."))
+        fail(M.text("The download rules need genres/tags, but BookOrbit did not supply them. No fallback folder was used.",
+            "Hämtningsreglerna behöver genrer/taggar, men BookOrbit skickade inte dessa. Ingen reservmapp användes."))
     end
     local ext = format(file)
     local source = file.fileName or file.filename or file.devicePath
@@ -256,7 +245,8 @@ end
 
 local function plan(catalog, detail, files, p)
     checked()
-    p = p or policy()
+    local frame = activeFrame(catalog)
+    p = p or (frame and frame.detail == detail and frame.policy) or policy()
     unchanged(p)
     local result = { policy = p, detail = detail, routes = {} }
     for _, file in ipairs(files or detail.files or {}) do
@@ -295,8 +285,11 @@ local function pathFor(catalog, filetype, device_path)
     return found, frame
 end
 
-local function prepare(catalog, path, p)
+local function prepare(catalog, path, p, writing)
     unchanged(p)
+    if writing and Naming.generated(p.worker.filename_profile) and require("libs/libkoreader-lfs").attributes(path) then
+        fail(Naming.occupied(path))
+    end
     local transfer = require("bookorbit_download_transfer")
     if not transfer.isInsideRoot(p.root, path) then fail("Unsafe Library Sync download destination.") end
     if M.owner:isCurrentDocumentPath(path) then fail("Close the open book before replacing its file.") end
@@ -453,7 +446,7 @@ function M.install(owner)
         return protect(function()
             local scope = plan(catalog, detail, { file })
             if scope.routes[fileKey(file)] ~= path then fail("The download path no longer matches Library Sync's preview. Reopen the dialog.") end
-            prepare(catalog, path, scope.policy)
+            prepare(catalog, path, scope.policy, true)
             return withFrame(catalog, scope, native, catalog, path, detail, file, ui)
         end, function(err)
             if ui and ui.finished then ui.finished(false, tostring(err)) end
@@ -504,7 +497,7 @@ function M.install(owner)
         if not destination or destination.path ~= path or destination.key ~= fileKey(file) or destination.id ~= id then
             fail("No verified Library Sync bulk destination.")
         end
-        prepare(catalog, path, destination.scope.policy)
+        prepare(catalog, path, destination.scope.policy, true)
         return withFrame(catalog, destination.scope, native, catalog, ctx, detail, file, path, id)
     end end)
     hook(Catalog, "bulkSummary", function(native) return function(catalog, ctx, ...)

@@ -296,6 +296,58 @@ test("bulk fetches missing categories only when needed, then uses native transfe
     assert(transfers[#transfers].path == expected)
     assert(b.genres == nil and b.tags == nil, "native manifest mutated")
 end)
+test("bulk shares filename rules and fetches missing categories only for rules that need them", function()
+    local native_dofile, reads = dofile, 0
+    local rules = { filename = "{title}" }
+    dofile = function(path)
+        if path ~= "/demo.lua" then return native_dofile(path) end
+        reads = reads + 1
+        return rules
+    end
+    files["/demo.lua"] = { mode = "file", size = 5, modification = 1 }
+    owner.routing_profile, owner.filename_profile, owner.path_rules_file = "flat", "custom_rules", "/demo.lua"
+    local ctx = bulkctx()
+    local count, prev = metadata_calls, #transfers
+    for i = 1, 10 do
+        local b = book(800 + i, "cbz", "Manga " .. i)
+        b.genres, b.tags = nil, nil
+        catalog:bulkProcessBook(ctx, b)
+        assert(not ctx.library_sync_error, ctx.library_sync_error)
+    end
+    assert(#transfers == prev + 10 and metadata_calls == count and reads == 1)
+    rules = { rules = {{ genre = "Manga", filename = "Volume - {title}" }}, filename = "{title}" }
+    local b = book(811, "cbz", "Series")
+    b.genres, b.tags = nil, nil
+    catalog:bulkProcessBook(bulkctx(), b)
+    assert(reads == 2 and metadata_calls == count + 1)
+    assert(transfers[#transfers].path == "/library/Volume - Series.cbz")
+    rules = { needs_categories = true, filename = function(b, h) return h.primary_genre(b) .. " " .. b.title end }
+    catalog:bulkProcessBook(bulkctx(), b)
+    assert(reads == 3 and metadata_calls == count + 2)
+    dofile = native_dofile
+    owner.routing_profile, owner.filename_profile, owner.path_rules_file = "swedish_genre_example", "sync_default", nil
+end)
+test("BookOrbit respects template previews, changed numbering and occupied paths", function()
+    owner.routing_profile, owner.filename_profile = "flat", "template"
+    owner.filename_digits, owner.filename_template = 3, "{series_index} - {title}"
+    local b = book(820, "cbz", "Dawn"); b.seriesIndex = "2.50"
+    local path = "/library/002.5 - Dawn.cbz"
+    local before = #transfers
+    local page = assert(openSheet(b))
+    owner.filename_digits = 4
+    page.on_action(page, {kind = "start"}); flush()
+    assert(#transfers == before, "stale preview was used")
+    page.on_action(page, {kind = "cancel"})
+    owner.filename_digits = 3
+    files[path] = { mode = "file", size = 123 }
+    catalog:downloadFile(path, b, b.files[1]); flush()
+    assert(#transfers == before and files[path].size == 123)
+    files[path] = nil
+    catalog:downloadDefaultFile(b, b.files[1]); flush()
+    assert(#transfers == before + 1 and transfers[#transfers].path == path)
+    owner.filename_digits, owner.filename_template = nil, nil
+    owner.routing_profile, owner.filename_profile = "swedish_genre_example", "sync_default"
+end)
 test("flat/server-filename bulk needs no detail request", function()
     owner.routing_profile, owner.filename_profile = "flat", "grimmory_file"
     local b = book(2); b.genres, b.tags = nil, nil
@@ -475,6 +527,14 @@ test("setting is opt-in and persists without changing other saved settings", fun
     assert(saved:find("bookorbit_download_rules=true\n", 1, true))
     local loaded = owner:loadSettings()
     assert(loaded.bookorbit_download_rules and loaded.server_url == owner.server_url and loaded.local_path == owner.local_path)
+    local old_profile = owner.filename_profile
+    assert(loaded.filename_digits == 2 and loaded.filename_template == "{series_index} - {title} - {author}")
+    owner.filename_profile, owner.filename_template, owner.filename_digits = "template", "Vol={series_index} - {title}", 4
+    output = {}
+    assert(owner:saveSettings())
+    loaded = owner:loadSettings()
+    assert(loaded.filename_profile == "template" and loaded.filename_template == owner.filename_template and loaded.filename_digits == 4)
+    owner.filename_profile, owner.filename_template, owner.filename_digits = old_profile, nil, nil
     owner.bookorbit_download_rules = false; output = {}
     assert(owner:saveSettings()); assert(not owner:loadSettings().bookorbit_download_rules)
     owner.bookorbit_download_rules = true

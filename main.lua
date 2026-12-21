@@ -10,6 +10,7 @@ local dump = require("dump")
 local Updater = require("grimmory_updater")
 local Providers = require("providers/init")
 local Metadata = require("library_sync_metadata")
+local Naming = require("library_sync_naming")
 
 local GrimmorySync = WidgetContainer:new{
     name = "grimmorysync",
@@ -94,6 +95,7 @@ local DEFAULT_LOCAL_PATH = isAndroid() and ANDROID_LIBRARY_DIR or DATA_DIR
 local DEFAULT_PATH_RULES_FILE = dataPath("library_sync_path_rules.lua")
 local MAX_HISTORY = 15
 local PROGRESS_STEP_DELAY_S = 0.2
+local DOWNLOAD_TMP_SUFFIX = ".grimmorytmp"
 local AUTHOR_IMAGE_EXTS = { "jpg", "jpeg", "png", "gif", "bmp", "webp", "tiff", "tif" }
 local MIRROR_TRASH_DIR = ".library-sync-trash"
 local MIRROR_LARGE_CLEANUP_MIN_COUNT = 20
@@ -159,10 +161,14 @@ local ROUTING_PROFILE_LIST = {
     { id = ROUTING_PROFILE_SWEDISH_EXAMPLE, label = _("Swedish genre example") },
 }
 local FILENAME_PROFILE_LIST = {
-    { id = FILENAME_PROFILE_GRIMMORY, label = _("Server file name") },
-    { id = FILENAME_PROFILE_SYNC_DEFAULT, label = _("Library Sync default") },
-    { id = FILENAME_PROFILE_CALIBRE_TITLE_AUTHORS, label = _("Calibre title-authors") },
-    { id = FILENAME_PROFILE_CUSTOM, label = _("Custom rules file") },
+    { id = FILENAME_PROFILE_GRIMMORY, label = Naming.text("Server file name", "Serverns filnamn") },
+    { id = FILENAME_PROFILE_SYNC_DEFAULT, label = Naming.text("Library Sync default", "Library Syncs standardnamn") },
+    { id = FILENAME_PROFILE_CALIBRE_TITLE_AUTHORS, label = Naming.text("Calibre title-authors", "Calibre (titel och författare)") },
+    { id = "manga", label = _("Manga") },
+    { id = "book_series", label = Naming.text("Book series", "Bokserier") },
+    { id = "standalone", label = Naming.text("Standalone books", "Fristående böcker") },
+    { id = "template", label = Naming.text("Edit filename template…", "Redigera filnamnsmall…") },
+    { id = FILENAME_PROFILE_CUSTOM, label = Naming.text("Custom rules file", "Egen regelfil") },
 }
 local AUTO_REFRESH_INTERVAL_LIST = {
     { hours = 0, label = _("Off") },
@@ -740,6 +746,8 @@ function GrimmorySync:loadSettings()
             routing_profile = ROUTING_PROFILE_FLAT,
             path_rules_file = DEFAULT_PATH_RULES_FILE,
             filename_profile = FILENAME_PROFILE_GRIMMORY,
+            filename_template = Naming.default_template,
+            filename_digits = 2,
             bookorbit_download_rules = false,
             selected_feed = "",
             selected_feed_label = "",
@@ -818,6 +826,8 @@ function GrimmorySync:loadSettings()
         routing_profile = routing_profile,
         path_rules_file = settings.path_rules_file or DEFAULT_PATH_RULES_FILE,
         filename_profile = filename_profile,
+        filename_template = settings.filename_template or Naming.default_template,
+        filename_digits = Naming.width(settings.filename_digits),
         bookorbit_download_rules = settingToBool(settings.bookorbit_download_rules, false),
         selected_feed = settings.selected_feed or "",
         selected_feed_label = settings.selected_feed_label or "",
@@ -853,6 +863,8 @@ function GrimmorySync:saveSettings()
     file:write("routing_profile=" .. (self.routing_profile or ROUTING_PROFILE_FLAT) .. "\n")
     file:write("path_rules_file=" .. (self.path_rules_file or DEFAULT_PATH_RULES_FILE) .. "\n")
     file:write("filename_profile=" .. (self.filename_profile or FILENAME_PROFILE_SYNC_DEFAULT) .. "\n")
+    file:write("filename_template=" .. (self.filename_template or Naming.default_template):gsub("%c", " ") .. "\n")
+    file:write("filename_digits=" .. Naming.width(self.filename_digits) .. "\n")
     file:write("bookorbit_download_rules=" .. boolToSetting(self.bookorbit_download_rules == true) .. "\n")
     file:write("selected_feed=" .. (self.selected_feed or "") .. "\n")
     file:write("selected_feed_label=" .. (self.selected_feed_label or "") .. "\n")
@@ -1132,6 +1144,8 @@ function GrimmorySync:init()
     self.routing_profile = settings.routing_profile
     self.path_rules_file = settings.path_rules_file
     self.filename_profile = settings.filename_profile
+    self.filename_template = settings.filename_template
+    self.filename_digits = settings.filename_digits
     self.bookorbit_download_rules = settings.bookorbit_download_rules == true
     self.selected_feed = settings.selected_feed or ""
     self.selected_feed_label = settings.selected_feed_label or ""
@@ -1345,7 +1359,7 @@ function GrimmorySync:addToMainMenu(menu_items)
                 end,
             },
             {
-                text = _("Download file naming"),
+                text = Naming.text("Download file naming", "Filnamn för hämtningar"),
                 sub_item_table_func = function()
                     return self:getFilenameProfileMenu()
                 end,
@@ -1721,23 +1735,7 @@ function GrimmorySync:getRoutingProfileMenu()
 end
 
 function GrimmorySync:getFilenameProfileMenu()
-    local items = {}
-    for _, profile in ipairs(FILENAME_PROFILE_LIST) do
-        local profile_id = profile.id
-        table.insert(items, {
-            text = profile.label,
-            checked_func = function()
-                return (self.filename_profile or FILENAME_PROFILE_SYNC_DEFAULT) == profile_id
-            end,
-            keep_menu_open = true,
-            callback = function()
-                self.filename_profile = profile_id
-                self:saveSettings()
-            end,
-        })
-    end
-
-    return items
+    return require("library_sync_naming_ui").menu(self, FILENAME_PROFILE_LIST)
 end
 
 function GrimmorySync:showServerTypeConfig()
@@ -3209,7 +3207,7 @@ end
 -- Values that are not plain numbers are returned unchanged.
 function GrimmorySync:padSeriesIndex(value, width)
     value = trim(tostring(value == nil and "" or value))
-    width = tonumber(width) or 2
+    width = math.max(1, math.min(12, math.floor(tonumber(width) or Naming.width(self.filename_digits))))
     local integer, fraction = value:match("^(%d+)(%.?%d*)$")
     if not integer then return value end
     if #integer < width then integer = string.rep("0", width - #integer) .. integer end
@@ -3306,7 +3304,9 @@ function GrimmorySync:evaluateCustomRuleTable(rules, book, helpers, strict)
     if type(rule_list) ~= "table" then return "" end
 
     for _, rule in ipairs(rule_list) do
-        if type(rule) == "table" and self:customRuleMatches(rule, book, helpers, strict) then
+        -- A filename-only rule must not hide a later folder rule.
+        if type(rule) == "table" and (rule.filename == nil or rule.path or rule.folder or rule.fallback)
+            and self:customRuleMatches(rule, book, helpers, strict) then
             if rule.series == true and helpers.series(book) == "" and rule.fallback then
                 return self:formatPathTemplate(rule.fallback, book, helpers)
             end
@@ -3319,7 +3319,8 @@ end
 
 function GrimmorySync:customTargetPath(book)
     local rules_path = self.path_rules_file or DEFAULT_PATH_RULES_FILE
-    local ok, rules = pcall(dofile, rules_path)
+    local ok, rules = true, self._path_rules
+    if not rules then ok, rules = pcall(dofile, rules_path) end
     if not ok then
         logger.warn("[GrimmorySync] Could not load custom path rules:", rules_path, rules)
         return ""
@@ -3333,7 +3334,7 @@ function GrimmorySync:customTargetPath(book)
         ok_resolve, result = pcall(rules.resolve, book, helpers)
     elseif type(rules) == "table" then
         ok_resolve, result = pcall(function()
-            return self:evaluateCustomRuleTable(rules, book, helpers)
+            return self:evaluateCustomRuleTable(rules, book, helpers, self._path_rules ~= nil)
         end)
     else
         logger.warn("[GrimmorySync] Custom path rules must return a function or table:", rules_path)
@@ -3341,6 +3342,7 @@ function GrimmorySync:customTargetPath(book)
     end
 
     if not ok_resolve then
+        if self._path_rules then error(result, 0) end
         logger.warn("[GrimmorySync] Custom path rules failed:", result)
         return ""
     end
@@ -3353,7 +3355,8 @@ end
 function GrimmorySync:customFilename(book)
     book = book or {}
     local rules_path = self.path_rules_file or DEFAULT_PATH_RULES_FILE
-    local ok, rules = pcall(dofile, rules_path)
+    local ok, rules = true, self._path_rules
+    if not rules then ok, rules = pcall(dofile, rules_path) end
     if not ok then
         return nil, string.format(_("Could not load the custom rules file %s: %s"), tostring(rules_path), tostring(rules))
     end
@@ -3385,6 +3388,8 @@ function GrimmorySync:customFilename(book)
 
     local value
     if type(source) == "string" then
+        local valid, err = Naming.validate(source, true)
+        if not valid then return nil, err end
         value = self:formatFilenameTemplate(source, book, helpers)
     elseif type(source) == "function" then
         local ok_call, result = pcall(source, book, helpers)
@@ -3396,14 +3401,7 @@ function GrimmorySync:customFilename(book)
         return nil, _("The custom 'filename' rule must be a template string or a function.")
     end
 
-    if type(value) ~= "string" then
-        return nil, _("The custom file name rule did not return text.")
-    end
-    value = self:sanitizeFilenamePart(value)
-    if not value or value == "." or value == ".." then
-        return nil, _("The custom file name rule returned an empty file name.")
-    end
-    return value
+    return Naming.clean(self, value)
 end
 
 function GrimmorySync:generateTargetPath(book)
@@ -3442,28 +3440,13 @@ function GrimmorySync:remoteBooksHaveGenres(remote_books)
 end
 
 function GrimmorySync:validateCustomFilenames(remote_books)
-    if self.filename_profile ~= FILENAME_PROFILE_CUSTOM then return true, nil end
-    for _index, book in ipairs(remote_books or {}) do
-        local filename, err = self:customFilename(book)
-        if not filename then
-            return false, string.format(
-                _("Custom file name rules could not name \"%s\":\n\n%s\n\nNo books were downloaded."),
-                tostring(book.title or "?"), tostring(err))
-        end
-    end
-    return true, nil
+    return Naming.plan(self, remote_books or {}, DEFAULT_PATH_RULES_FILE)
 end
 
 function GrimmorySync:validateDownloadRoutingMetadata(remote_books, api_error)
-    local names_ok, names_err = self:validateCustomFilenames(remote_books)
-    if not names_ok then return false, names_err end
-
-    if not self:routingProfileRequiresGenres() or #(remote_books or {}) == 0 then
-        return true, nil
-    end
-
-    if self:remoteBooksHaveGenres(remote_books) then
-        return true, nil
+    if not self:routingProfileRequiresGenres() or #(remote_books or {}) == 0
+        or self:remoteBooksHaveGenres(remote_books) then
+        return self:validateCustomFilenames(remote_books)
     end
 
     local message = _("Folder profile needs genre metadata, but no genres were available from OPDS or the server API.")
@@ -3624,14 +3607,24 @@ function GrimmorySync:preferredDownloadFilename(book)
         end
     elseif profile == FILENAME_PROFILE_CALIBRE_TITLE_AUTHORS then
         filename = self:calibreTitleAuthorsFilename(book)
-    elseif profile == FILENAME_PROFILE_CUSTOM then
-        local custom, err = self:customFilename(book)
-        if not custom then error(err, 0) end
-        filename = custom
+    elseif Naming.generated(profile) then
+        local err
+        if profile == FILENAME_PROFILE_CUSTOM then
+            filename, err = self:customFilename(book)
+        else
+            local template = Naming.templates[profile] or self.filename_template or Naming.default_template
+            filename, err = Naming.render(self, book, template, self.filename_digits)
+        end
+        if not filename then error(err, 0) end
     end
 
     filename = filename or self:syncDefaultFilename(book) or self:calibreTitleAuthorsFilename(book)
-    return self:withBookExtension(filename or "Untitled", self:bookFileExtension(book))
+    local result = self:withBookExtension(filename or "Untitled", self:bookFileExtension(book))
+    if Naming.generated(profile) and #result + #DOWNLOAD_TMP_SUFFIX > 255 then
+        error(string.format(Naming.text("File name exceeds %d bytes.", "Filnamnet är längre än %d byte."),
+            255 - #DOWNLOAD_TMP_SUFFIX), 0)
+    end
+    return result
 end
 
 function GrimmorySync:generatePossibleFilenames(book)
@@ -3767,13 +3760,34 @@ function GrimmorySync:comparisonKeyVariants(str)
     return variants
 end
 
-function GrimmorySync:buildLocalBookIndex(local_books)
+function GrimmorySync:buildLocalBookIndex(local_books, manifest)
     local index = {
         lookup = {},
         path_lookup = {},
         absolute_path_lookup = {},
         files = {},
     }
+
+    if Naming.generated(self.filename_profile) then
+        -- These profiles never use fuzzy or global basename matching. Index
+        -- tracked identities once instead of rescanning the manifest per book.
+        index.relative_lookup = {}
+        for _, book in ipairs(local_books) do
+            index.relative_lookup[Naming.pathKey(book.filename)] = book
+            if book.path then index.absolute_path_lookup[self:normalizePathForCompare(book.path)] = book end
+        end
+        if manifest then
+            index.by_remote_key = {}
+            for path, entry in pairs(manifest.books or {}) do
+                if type(entry) == "table" and entry.remote_key then
+                    local group = index.by_remote_key[entry.remote_key] or {}
+                    group[path] = entry
+                    index.by_remote_key[entry.remote_key] = group
+                end
+            end
+        end
+        return index
+    end
 
     for _, book in ipairs(local_books) do
         -- Extract just the filename from the path (it may include routed subdirectories).
@@ -3800,7 +3814,12 @@ function GrimmorySync:buildLocalBookIndex(local_books)
     return index
 end
 
-function GrimmorySync:findLocalMatch(remote, local_index)
+function GrimmorySync:findLocalMatch(remote, local_index, plan)
+    -- A generated basename (for example 01.cbz) is never a global identity.
+    if Naming.generated(self.filename_profile) then
+        local relative = plan and plan.paths[remote] or self:preferredDownloadRelativePath(remote)
+        return local_index.relative_lookup[Naming.pathKey(relative)], relative, false
+    end
     local possible_names = self:generatePossibleFilenames(remote)
     local possible_paths = self:generatePossibleRelativePaths(remote)
     local remote_extension = self:bookFileExtension(remote)
@@ -6057,9 +6076,13 @@ function GrimmorySync:manifestIdentityCandidates(remote, local_index, manifest, 
 
     scope = scope or self:currentSyncScope()
     local remote_extension = self:bookFileExtension(remote)
-    for key, entry in pairs((manifest and manifest.books) or {}) do
+    local entries = manifest and manifest.books
+    if local_index.by_remote_key then entries = local_index.by_remote_key[remote_key] end
+    local file_id = Naming.generated(self.filename_profile) and self.server_type == SERVER_BOOKORBIT and self:bookOrbitFileId(remote)
+    for key, entry in pairs(entries or {}) do
         if type(entry) == "table"
             and entry.remote_key == remote_key
+            and (not file_id or not entry.bookorbit_file_id or tostring(entry.bookorbit_file_id) == file_id)
             and self:manifestEntryMatchesScope(entry, scope)
             and self:bookExtensionForPath(key) == remote_extension then
             local normalized_path = self:normalizePathForCompare(key)
@@ -6077,14 +6100,18 @@ function GrimmorySync:manifestIdentityCandidates(remote, local_index, manifest, 
     return candidates
 end
 
-function GrimmorySync:selectCanonicalManifestCandidate(remote, candidates)
+function GrimmorySync:selectCanonicalManifestCandidate(remote, candidates, plan)
     if #(candidates or {}) == 0 then return nil end
     if #candidates == 1 then return candidates[1] end
 
-    local preferred_ok, preferred_path = pcall(self.preferredDownloadRelativePath, self, remote)
-    local preferred = preferred_ok and self:normalizeForComparison(preferred_path) or ""
+    local preferred_path = plan and plan.paths[remote]
+    if not preferred_path then
+        local ok, path = pcall(self.preferredDownloadRelativePath, self, remote)
+        if ok then preferred_path = path end
+    end
+    local preferred = preferred_path and Naming.pathKey(preferred_path) or ""
     for _, candidate in ipairs(candidates) do
-        local relative = self:normalizeForComparison(self:relativeBookPath(candidate.path))
+        local relative = Naming.pathKey(self:relativeBookPath(candidate.path))
         if preferred ~= "" and relative == preferred then
             return candidate
         end
@@ -6099,14 +6126,14 @@ function GrimmorySync:selectCanonicalManifestCandidate(remote, candidates)
     return candidates[1]
 end
 
-function GrimmorySync:findManifestIdentityMatch(remote, local_index, manifest, scope)
+function GrimmorySync:findManifestIdentityMatch(remote, local_index, manifest, scope, plan)
     local candidates = self:manifestIdentityCandidates(remote, local_index, manifest, scope)
-    local canonical = self:selectCanonicalManifestCandidate(remote, candidates)
+    local canonical = self:selectCanonicalManifestCandidate(remote, candidates, plan)
     if not canonical then return nil, nil, candidates end
     return canonical.book, canonical, candidates
 end
 
-function GrimmorySync:buildMirrorCleanupQueue(local_books, remote_books, manifest, catalog_remote_keys)
+function GrimmorySync:buildMirrorCleanupQueue(local_books, remote_books, manifest, catalog_remote_keys, plan)
     local queue = {}
     local stats = {
         skipped_open = 0,
@@ -6123,7 +6150,7 @@ function GrimmorySync:buildMirrorCleanupQueue(local_books, remote_books, manifes
     manifest = manifest or self:loadManifest()
     local scope = self:currentSyncScope()
     local remote_keys = catalog_remote_keys or self:remoteBookKeySet(remote_books)
-    local local_index = self:buildLocalBookIndex(local_books)
+    local local_index = self:buildLocalBookIndex(local_books, manifest)
     local duplicate_paths = {}
     local checked_remote_keys = {}
 
@@ -6133,7 +6160,7 @@ function GrimmorySync:buildMirrorCleanupQueue(local_books, remote_books, manifes
             checked_remote_keys[remote_key] = true
             local candidates = self:manifestIdentityCandidates(remote, local_index, manifest, scope)
             if #candidates > 1 then
-                local canonical = self:selectCanonicalManifestCandidate(remote, candidates)
+                local canonical = self:selectCanonicalManifestCandidate(remote, candidates, plan)
                 for _, candidate in ipairs(candidates) do
                     if not canonical or candidate.key ~= canonical.key then
                         duplicate_paths[candidate.key] = true
@@ -6701,15 +6728,20 @@ function GrimmorySync:startMirrorTrashRestore()
     end)
 end
 
-function GrimmorySync:buildMissingBookQueue(local_books, remote_books)
-    local local_index = self:buildLocalBookIndex(local_books)
+function GrimmorySync:buildMissingBookQueue(local_books, remote_books, plan)
+    if not plan then
+        local ok, err
+        ok, err, plan = self:validateCustomFilenames(remote_books)
+        if not ok then return nil, err end
+    end
     local manifest = self:loadManifest()
+    local local_index = self:buildLocalBookIndex(local_books, manifest)
     local missing, existing = {}, {}
     local manifest_changed = false
     local scope = self:currentSyncScope()
 
-    for _, remote in ipairs(remote_books) do
-        local matched_book, identity_match = self:findManifestIdentityMatch(remote, local_index, manifest, scope)
+    for _, remote in ipairs(plan and plan.books or remote_books) do
+        local matched_book, identity_match = self:findManifestIdentityMatch(remote, local_index, manifest, scope, plan)
         local matched_name
         local fuzzy = false
         if identity_match then
@@ -6722,7 +6754,12 @@ function GrimmorySync:buildMissingBookQueue(local_books, remote_books)
                 ")"
             )
         else
-            matched_book, matched_name, fuzzy = self:findLocalMatch(remote, local_index)
+            matched_book, matched_name, fuzzy = self:findLocalMatch(remote, local_index, plan)
+            -- With generated names only a known identity can authorize metadata
+            -- writes or adoption by mirror cleanup. A path alone is ambiguous.
+            if plan and plan.generated and matched_book then
+                return nil, Naming.occupied(matched_name)
+            end
         end
 
         if matched_book then
@@ -6750,11 +6787,12 @@ function GrimmorySync:buildMissingBookQueue(local_books, remote_books)
         self:saveManifest(manifest)
     end
 
-    return missing, manifest, existing
+    return missing, manifest, existing, plan
 end
 
 function GrimmorySync:compareAndDownload(local_books, remote_books)
-    local missing, manifest, existing = self:buildMissingBookQueue(local_books, remote_books)
+    local missing, manifest, existing, plan = self:buildMissingBookQueue(local_books, remote_books)
+    if not missing then return 0, manifest end
     local result = Metadata.runBlocking(self, existing)
     local manifest_changed = false
     
@@ -6776,7 +6814,7 @@ function GrimmorySync:compareAndDownload(local_books, remote_books)
             book.title
         ))
         
-        local downloaded, path = self:downloadBook(book, nil, { metadata_result = result })
+        local downloaded, path = self:downloadBook(book, nil, { metadata_result = result, plan = plan })
         if downloaded then
             count = count + 1
             if path then
@@ -6795,7 +6833,7 @@ function GrimmorySync:compareAndDownload(local_books, remote_books)
     return count, result.last_error
 end
 
-function GrimmorySync:downloadMissingBooksAsync(missing, manifest, done_callback, metadata_result)
+function GrimmorySync:downloadMissingBooksAsync(missing, manifest, done_callback, metadata_result, plan)
     local total = #missing
     local count = 0
     local failed = 0
@@ -6868,7 +6906,7 @@ function GrimmorySync:downloadMissingBooksAsync(missing, manifest, done_callback
                 return
             end
 
-            local downloaded, path, download_err = self:downloadBook(book, nil, { metadata_result = metadata_result })
+            local downloaded, path, download_err = self:downloadBook(book, nil, { metadata_result = metadata_result, plan = plan })
             if downloaded then
                 count = count + 1
                 if path then
@@ -6889,8 +6927,8 @@ end
 
 function GrimmorySync:buildMetadataRefreshQueue(local_books, remote_books, options)
     options = options or {}
-    local local_index = self:buildLocalBookIndex(local_books)
     local manifest = self:loadManifest()
+    local local_index = self:buildLocalBookIndex(local_books, manifest)
     local matched = {}
     local skipped = 0
     local manifest_changed = false
@@ -6913,7 +6951,7 @@ function GrimmorySync:buildMetadataRefreshQueue(local_books, remote_books, optio
                 "->",
                 identity_match.path
             )
-        else
+        elseif not Naming.generated(self.filename_profile) then
             matched_book, matched_name, fuzzy = self:findLocalMatch(remote, local_index)
         end
         if matched_book and matched_book.path then
@@ -7345,11 +7383,16 @@ function GrimmorySync:downloadBook(book, target_path, options)
         dir_path = full_path:match("(.+)/[^/]+$") or self.local_path
         display_path = full_path
     else
-        local path_ok, relative_path = pcall(self.preferredDownloadRelativePath, self, book)
-        if not path_ok then
-            return false, nil, tostring(relative_path)
+        if options.plan then
+            display_path = options.plan.paths[book]
+            if not display_path or options.plan.root ~= self.local_path or options.plan.profile ~= self.filename_profile then
+                return false, nil, _("Download plan changed. Restart the sync.")
+            end
+        else
+            local path_ok, relative_path = pcall(self.preferredDownloadRelativePath, self, book)
+            if not path_ok then return false, nil, tostring(relative_path) end
+            display_path = relative_path
         end
-        display_path = relative_path
 
         if display_path:match("/") then
             full_path = self.local_path .. "/" .. display_path
@@ -7376,6 +7419,11 @@ function GrimmorySync:downloadBook(book, target_path, options)
         return false, nil, _("Refusing download because the publication format does not match the target file.")
     end
 
+    -- Only an explicit metadata refresh may replace an existing file.
+    local new_download = not target_path or target_path == ""
+    if new_download and lfs.attributes(full_path) then
+        return false, nil, Naming.occupied(display_path)
+    end
     -- Create directories
     if not ensureDir(dir_path) then
         return false, nil, string.format(_("Could not create destination folder: %s"), dir_path)
@@ -7392,7 +7440,7 @@ function GrimmorySync:downloadBook(book, target_path, options)
         headers["authorization"] = "Basic " .. mime.b64(self.username .. ":" .. self.password)
     end
     
-    local tmp_path = full_path .. ".grimmorytmp"
+    local tmp_path = full_path .. DOWNLOAD_TMP_SUFFIX
     local success, download_err, status_code, response_headers = self:downloadToTemporaryFile(
         download_url,
         headers,
@@ -7476,9 +7524,13 @@ function GrimmorySync:downloadBook(book, target_path, options)
     end
 
     local backup_path = full_path .. ".grimmorybak"
-    pcall(os.remove, backup_path)
     local existing_attr = lfs.attributes(full_path)
+    if existing_attr and new_download then
+        pcall(os.remove, tmp_path)
+        return false, nil, Naming.occupied(display_path)
+    end
     if existing_attr then
+        pcall(os.remove, backup_path)
         local ok_rename, rename_err = os.rename(full_path, backup_path)
         if not ok_rename then
             logger.err("[GrimmorySync] Cannot backup existing file:", full_path, "error:", rename_err or "unknown")
@@ -8258,7 +8310,7 @@ function GrimmorySync:performSync()
             return false, ABORTED
         end
 
-        local routing_ok, routing_err = self:validateDownloadRoutingMetadata(remote_books, api_error)
+        local routing_ok, routing_err, plan = self:validateDownloadRoutingMetadata(remote_books, api_error)
         if not routing_ok then
             return false, routing_err
         end
@@ -8269,15 +8321,18 @@ function GrimmorySync:performSync()
             #remote_books
         ))
         
-        local missing, manifest, existing = self:buildMissingBookQueue(local_books, remote_books)
+        local missing, manifest, existing = self:buildMissingBookQueue(local_books, remote_books, plan)
+        if not missing then return false, manifest end
         local cleanup_queue, cleanup_stats = self:buildMirrorCleanupQueue(
             local_books,
             remote_books,
             manifest,
-            catalog_stats and catalog_stats.remote_keys
+            catalog_stats and catalog_stats.remote_keys,
+            plan
         )
         return true, {
             missing = missing,
+            plan = plan,
             existing = existing,
             manifest = manifest,
             cleanup_queue = cleanup_queue,
@@ -8421,7 +8476,7 @@ function GrimmorySync:performSync()
         end
 
           finishWithMirrorCleanup(result.downloaded or 0)
-      end, stats.metadata)
+      end, stats.metadata, stats.plan)
     end
 
     local function continueSync()
