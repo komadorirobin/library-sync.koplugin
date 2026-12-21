@@ -39,7 +39,7 @@ The plugin was previously distributed as `grimmory-sync.koplugin`. New installat
 - Safe, manifest-based metadata refresh for existing EPUB and CBZ files.
 - Optional KOReader metadata and cover updates that keep book files and their hashes unchanged.
 - Optional automatic metadata refresh at startup or on an interval.
-- Configurable folder routing and file naming.
+- Configurable folders and [filename templates](#download-file-naming) with live previews, series numbering and collision checks.
 - Bookshelf-compatible author image downloads and BookOrbit uploads.
 - Automatic registration of downloaded EPUB and CBZ files in BookOrbit's local matching state.
 - SimpleUI actions and recent-download history.
